@@ -1,0 +1,20 @@
+name: Back to 2008
+on: workflow_dispatch
+jobs:
+  commit:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Commit for every day in 2008
+        run: |
+          git config user.name "cnvtuber"
+          git config user.email "cnvtuber@qq.com"
+          for d in $(seq 0 365); do
+            DATE=$(date -u -d "2008-01-01 + $d days" +%Y-%m-%d)
+            echo "Hello $DATE" >> 2008.txt
+            git add .
+            GIT_AUTHOR_DATE="${DATE}T12:00:00+00:00" GIT_COMMITTER_DATE="${DATE}T12:00:00+00:00" git commit -m "$DATE" || true
+          done
+          git push
