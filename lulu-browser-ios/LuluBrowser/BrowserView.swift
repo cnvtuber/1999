@@ -58,7 +58,6 @@ struct BrowserView: View {
         var id: Int { hashValue } }
     var body: some View {
         VStack(spacing: 0) {
-            titleBar
             addressBar
             if store.isLoading || (store.progress > 0 && store.progress < 1) {
                 ProgressView(value: max(store.progress, 0.05)).progressViewStyle(.linear).tint(Theme.accent)
@@ -66,7 +65,7 @@ struct BrowserView: View {
             } else { Divider() }
             ZStack(alignment: .top) {
                 if store.isNewTabPage {
-                    NewTabPage(onOpen: { store.navigate($0) }).environmentObject(store)
+                    NewTabPage(onOpen: { store.navigate($0) }, openSheet: { sheet = $0 }).environmentObject(store)
                 } else {
                     WebView(store: store)
                         .id("\(store.activeTab?.id.uuidString ?? "")-\(store.isPrivate)")
@@ -235,6 +234,7 @@ struct BrowserView: View {
 struct NewTabPage: View {
     @EnvironmentObject var store: Store
     var onOpen: (String) -> Void
+    var openSheet: (BrowserView.SheetKind) -> Void
     @State var query = ""
     @State var showAdd = false
     @State var newTitle = ""
@@ -242,52 +242,43 @@ struct NewTabPage: View {
     let cols = [GridItem(.adaptive(minimum: 72), spacing: 18)]
     var body: some View {
         ScrollView {
-            VStack(spacing: 26) {
-                Spacer(minLength: 36)
-                OrangeLogo(size: 76)
-                Text("橘子浏览器").font(.system(size: 28, weight: .bold)).foregroundColor(.primary)
-                HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass").foregroundColor(.secondary)
+            VStack(spacing: 22) {
+                Spacer(minLength: 30)
+                Image("OrangeLogo").resizable().scaledToFit()
+                    .frame(width: 96, height: 96)
+                    .clipShape(RoundedRectangle(cornerRadius: 26))
+                    .shadow(color: Theme.accent.opacity(0.25), radius: 10, y: 4)
+                Text("橘子浏览器").font(.system(size: 27, weight: .bold)).foregroundColor(.primary)
+                HStack(spacing: 9) {
+                    Image(systemName: "plus").foregroundColor(.secondary)
                     TextField("搜索或输入网址", text: $query)
                         .foregroundColor(.primary).tint(Theme.accent)
                         .autocapitalization(.none).disableAutocorrection(true).keyboardType(.webSearch)
                         .submitLabel(.go).onSubmit { onOpen(query) }
-                    if !query.isEmpty {
-                        Button { query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundColor(.secondary) }
-                    }
+                    Image(systemName: "mic.fill").foregroundColor(.secondary)
+                    Image(systemName: "camera.fill").foregroundColor(.secondary)
                 }
-                .padding(.horizontal, 16).frame(height: 48)
-                .background(Color(.secondarySystemBackground)).clipShape(Capsule())
-                .overlay(Capsule().stroke(Color(.separator).opacity(0.5), lineWidth: 1))
-                .shadow(color: .black.opacity(0.06), radius: 6, y: 2)
-                HStack(spacing: 10) {
-                    ForEach(store.data.bookmarks.prefix(3)) { bm in
-                        Button { onOpen(bm.url) } label: {
-                            Label(bm.title, systemImage: "star").font(.caption).foregroundColor(.primary)
-                                .lineLimit(1).padding(.horizontal, 12).padding(.vertical, 7)
-                                .overlay(Capsule().stroke(Color.secondary.opacity(0.45),
-                                         style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
-                        }
-                    }
-                    Button { showAdd = true } label: {
-                        Label("添加快捷方式", systemImage: "plus").font(.caption).foregroundColor(Theme.accent)
-                            .padding(.horizontal, 12).padding(.vertical, 7)
-                            .overlay(Capsule().stroke(Theme.accent.opacity(0.55),
-                                     style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
-                    }
-                }
+                .padding(.horizontal, 17).frame(height: 54)
+                .background(Color(.systemBackground)).clipShape(Capsule())
+                .overlay(Capsule().stroke(Color(.separator).opacity(0.45), lineWidth: 1))
+                .shadow(color: .black.opacity(0.07), radius: 8, y: 3)
                 if store.isPrivate {
-                    Label("无痕标签：不记录历史，关闭即清除", systemImage: "eyeglasses")
+                    Label("无痕模式：不记录历史，关闭即清除", systemImage: "eyeglasses")
                         .font(.caption).foregroundColor(.secondary)
+                        .padding(.horizontal, 12).padding(.vertical, 7)
+                        .overlay(Capsule().stroke(Color.secondary.opacity(0.4),
+                                 style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
                 }
+                // 常用网站
                 LazyVGrid(columns: cols, spacing: 20) {
                     ForEach(store.data.shortcuts) { s in
                         Button { onOpen(s.url) } label: {
                             VStack(spacing: 7) {
                                 FaviconView(urlString: favicon(s.url), size: 30)
-                                    .frame(width: 54, height: 54)
-                                    .background(Color(.secondarySystemBackground))
-                                    .clipShape(RoundedRectangle(cornerRadius: 15))
+                                    .frame(width: 56, height: 56)
+                                    .background(Color(.systemBackground))
+                                    .clipShape(RoundedRectangle(cornerRadius: 17))
+                                    .shadow(color: .black.opacity(0.05), radius: 4, y: 2)
                                 Text(s.title).font(.caption).foregroundColor(.primary).lineLimit(1)
                             }
                         }
@@ -299,13 +290,22 @@ struct NewTabPage: View {
                     }
                     Button { showAdd = true } label: {
                         VStack(spacing: 7) {
-                            Image(systemName: "plus").font(.title3).foregroundColor(.secondary)
-                                .frame(width: 54, height: 54)
-                                .background(Color(.secondarySystemBackground))
-                                .clipShape(RoundedRectangle(cornerRadius: 15))
+                            Image(systemName: "plus").font(.title3).foregroundColor(Theme.accent)
+                                .frame(width: 56, height: 56)
+                                .background(Color(.systemBackground))
+                                .clipShape(RoundedRectangle(cornerRadius: 17))
+                                .overlay(RoundedRectangle(cornerRadius: 17)
+                                    .stroke(Theme.accent.opacity(0.45), style: StrokeStyle(lineWidth: 1, dash: [5, 4])))
                             Text("添加").font(.caption).foregroundColor(.primary)
                         }
                     }
+                }
+                // 快捷卡片
+                HStack(spacing: 12) {
+                    card("star.fill", "书签") { openSheet(.bookmarks) }
+                    card("clock.arrow.circlepath", "历史记录") { openSheet(.history) }
+                    card("eyeglasses", "无痕") { store.newTab(isPrivate: true) }
+                    card("arrow.down.circle.fill", "下载") { openSheet(.downloads) }
                 }
                 if !store.data.history.isEmpty && !store.isPrivate {
                     VStack(alignment: .leading, spacing: 10) {
@@ -320,6 +320,9 @@ struct NewTabPage: View {
                                     }
                                     Spacer()
                                 }
+                                .padding(12)
+                                .background(Color(.systemBackground))
+                                .clipShape(RoundedRectangle(cornerRadius: 14))
                             }
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading)
@@ -340,6 +343,18 @@ struct NewTabPage: View {
                 store.data.shortcuts.append(Shortcut(title: t, url: u)); store.save()
                 newTitle = ""; newURL = ""
             }
+        }
+    }
+    func card(_ icon: String, _ title: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 7) {
+                Image(systemName: icon).font(.title3).foregroundColor(Theme.accent)
+                Text(title).font(.caption).foregroundColor(.primary)
+            }
+            .frame(maxWidth: .infinity).padding(.vertical, 14)
+            .background(Color(.systemBackground))
+            .clipShape(RoundedRectangle(cornerRadius: 17))
+            .shadow(color: .black.opacity(0.05), radius: 4, y: 2)
         }
     }
     func favicon(_ s: String) -> String? {
