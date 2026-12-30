@@ -193,6 +193,8 @@ struct BookmarksSheet: View {
     @State var showImport = false
     @State var exportDoc: BookmarkExportDoc?
     @State var message = ""
+    @State var copiedBundleID = false
+    @State var pasteHint = ""
     var body: some View {
         NavigationView {
             List {
@@ -206,10 +208,50 @@ struct BookmarksSheet: View {
                         }.disabled(store.googleSync.busy || !store.googleSync.enabled)
                         Button("退出谷歌账号", role: .destructive) { store.googleSync.signOut() }
                     } else {
+                        Button {
+                            store.navigate("https://console.cloud.google.com/apis/credentials/oauthclient")
+                            dismiss()
+                        } label: {
+                            Label("去 Google 免费获取 Client ID", systemImage: "arrow.up.right.square")
+                                .font(.body.weight(.semibold))
+                        }
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("只要弄一次，免费的，三步就好：").font(.caption.weight(.semibold))
+                            Text("① 点上面按钮打开 Google 页面，登录你的谷歌账号；没项目就点「创建项目」，名字随便起。")
+                            Text("② 创建凭据 → OAuth 客户端 ID，应用类型选「iOS」，Bundle ID 填下面这个（点右边复制）：")
+                            HStack {
+                                Text("com.lulu.browser").font(.caption.monospaced())
+                                Spacer()
+                                Button(copiedBundleID ? "已复制 ✓" : "复制 Bundle ID") {
+                                    UIPasteboard.general.string = "com.lulu.browser"
+                                    copiedBundleID = true
+                                }.font(.caption.weight(.semibold))
+                            }
+                            Text("③ 点「创建」，把页面给你的 Client ID（长得像 xxx.apps.googleusercontent.com）复制下来，回到这里点下面按钮，自动帮你填好。")
+                        }
+                        .font(.caption).foregroundColor(.secondary)
+                        Button {
+                            let raw = UIPasteboard.general.string ?? ""
+                            if let r = raw.range(of: "[0-9]+-[a-z0-9]+\\.apps\\.googleusercontent\\.com",
+                                                 options: .regularExpression) {
+                                store.googleSync.clientID = String(raw[r])
+                                pasteHint = "已自动识别并填好 Client ID ✓ 点下面登录就行"
+                            } else if raw.contains("apps.googleusercontent.com") {
+                                store.googleSync.clientID = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                                pasteHint = "已粘贴，检查一下没多空格就可以登录"
+                            } else {
+                                pasteHint = "剪贴板里没找到 Client ID，先去 Google 页面复制那串 xxx.apps.googleusercontent.com 再回来点"
+                            }
+                        } label: {
+                            Label("粘贴我复制的 Client ID（自动识别）", systemImage: "doc.on.clipboard")
+                        }
+                        if !pasteHint.isEmpty {
+                            Text(pasteHint).font(.caption).foregroundColor(.orange)
+                        }
                         TextField("Google OAuth iOS Client ID", text: $store.googleSync.clientID)
                             .autocapitalization(.none).disableAutocorrection(true).font(.caption)
                         Button("登录谷歌并同步") { store.googleSync.signIn(store: store) }
-                        Text("真同步需在 Google Cloud Console 建 iOS 类型 OAuth 客户端（Bundle ID: com.lulu.browser），把 Client ID 粘到上面一次。数据存 Drive 隐藏的 appDataFolder。")
+                        Text("同步数据存在你自己 Google Drive 的隐藏 appDataFolder 里，只有你能看到。")
                             .font(.caption2).foregroundColor(.secondary)
                     }
                     Text(store.googleSync.status).font(.caption).foregroundColor(.orange)
