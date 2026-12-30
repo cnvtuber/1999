@@ -160,7 +160,7 @@ struct BrowserView: View {
                 Button("取消") { addressFocused = false }
                     .font(.subheadline).foregroundColor(Theme.accent)
             } else if !store.isNewTabPage {
-                Button { store.isLoading ? store.webView?.stopLoading() : store.webView?.reload() } label: {
+                Button { if store.isLoading { store.webView?.stopLoading() } else { _ = store.webView?.reload() } } label: {
                     Image(systemName: store.isLoading ? "xmark" : "arrow.clockwise")
                         .font(.body).foregroundColor(.primary).frame(width: 32, height: 40)
                 }
