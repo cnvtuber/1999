@@ -1,0 +1,26 @@
+workflows:
+  ios-unsigned-ipa:
+    name: iOS unsigned IPA
+    max_build_duration: 60
+    environment:
+      xcode: latest
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: lulu-browser-ios
+          include: true
+          source: true
+    scripts:
+      - name: Generate project and build unsigned IPA
+        script: |
+          cd lulu-browser-ios
+          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+          xcodegen generate
+          xcodebuild -project LuluBrowser.xcodeproj -scheme LuluBrowser -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+          rm -rf Payload
+          mkdir -p Payload ../artifacts
+          cp -R build/Build/Products/Release-iphoneos/LuluBrowser.app Payload/
+          zip -r ../artifacts/LuluBrowser.ipa Payload
+    artifacts:
+      - artifacts/*.ipa
