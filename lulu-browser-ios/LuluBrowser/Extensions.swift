@@ -11,10 +11,8 @@ struct BrowserExtension: Codable, Identifiable {
     var version: String = "1.0"
     var enabled: Bool = true
     var matches: [String] = ["*://*/*"]
-    var contentJS: String = ""
+    var category: String = "工具"; var icon: String = "puzzlepiece.extension.fill"; var contentJS: String = ""
     var popupHTML: String = ""
-    var category: String = "工具"
-    var icon: String = "puzzlepiece.extension.fill"
 }
 
 enum ExtensionInstaller {
