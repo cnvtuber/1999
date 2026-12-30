@@ -70,7 +70,7 @@ struct WebView: UIViewRepresentable {
             }
         }
         func webView(_ wv: WKWebView, didFinish n: WKNavigation!) {
-            sync(wv, record: true); store.applyFont()
+            sync(wv, record: true); store.applyFont(); store.captureSnapshot()
         }
         func webView(_ wv: WKWebView, didCommit n: WKNavigation!) { sync(wv, record: false) }
         func webView(_ wv: WKWebView, didFail n: WKNavigation!, withError e: Error) { sync(wv, record: false) }

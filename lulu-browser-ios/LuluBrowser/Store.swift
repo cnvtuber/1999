@@ -44,6 +44,7 @@ enum SearchEngine: String, CaseIterable, Identifiable {
     @Published var googleSync = GoogleSync()
     @Published var findRequested = false
     @Published var playingURL: URL?
+    @Published var snapshots: [String: Data] = [:]
     @Published var isTranslated = false
     @Published var translateLang: String = UserDefaults.standard.string(forKey: "translateLang") ?? "zh-CN" {
         didSet { UserDefaults.standard.set(translateLang, forKey: "translateLang") }
@@ -113,7 +114,17 @@ enum SearchEngine: String, CaseIterable, Identifiable {
         address = displayAddress; pageTitle = ""; faviconURL = nil; videos = []
         if !url.isEmpty { navigate(url) }
     }
+    func captureSnapshot() {
+        guard let wv = webView, let tab = activeTab, !tab.url.isEmpty else { return }
+        let cfg = WKSnapshotConfiguration()
+        cfg.snapshotWidth = 360
+        wv.takeSnapshot(with: cfg) { [weak self] img, _ in
+            guard let img, let d = img.jpegData(compressionQuality: 0.6) else { return }
+            Task { @MainActor in self?.snapshots[tab.id.uuidString] = d }
+        }
+    }
     func switchTab(_ i: Int) {
+        captureSnapshot()
         guard data.tabs.indices.contains(i) else { return }
         data.activeTab = i; save()
         address = displayAddress; pageTitle = activeTab?.title ?? ""; faviconURL = nil; videos = []

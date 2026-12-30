@@ -4,53 +4,88 @@ import UniformTypeIdentifiers
 struct TabsSheet: View {
     @EnvironmentObject var store: Store
     @Environment(\.dismiss) var dismiss
+    @State var query = ""
+    @State var filterPrivate = false
     let cols = [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)]
+    var shown: [(Int, TabState)] {
+        Array(store.data.tabs.enumerated()).filter { _, tab in
+            (!filterPrivate || tab.isPrivate) &&
+            (query.isEmpty || tab.title.localizedCaseInsensitiveContains(query) || tab.url.localizedCaseInsensitiveContains(query))
+        }.map { ($0.offset, $0.element) }
+    }
     var body: some View {
         NavigationView {
-            ScrollView {
-                LazyVGrid(columns: cols, spacing: 14) {
-                    ForEach(Array(store.data.tabs.enumerated()), id: \.element.id) { i, tab in
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 6) {
-                                FaviconView(urlString: tab.url.isEmpty ? nil : "https://\(URL(string: tab.url)?.host ?? "")/favicon.ico", size: 16)
-                                Text(tab.title.isEmpty ? (tab.url.isEmpty ? "新标签页" : (URL(string: tab.url)?.host ?? tab.url)) : tab.title)
-                                    .font(.caption.bold()).lineLimit(1)
-                                Spacer()
-                                Button { store.closeTab(i) } label: {
-                                    Image(systemName: "xmark").font(.caption2.bold()).foregroundColor(.secondary)
-                                }
+            VStack(spacing: 0) {
+                HStack(spacing: 10) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass").foregroundColor(.secondary)
+                        TextField("搜索标签页", text: $query).autocapitalization(.none)
+                    }.padding(.horizontal, 12).frame(height: 38)
+                        .background(Color(.secondarySystemBackground)).clipShape(Capsule())
+                    Button { filterPrivate.toggle() } label: {
+                        Image(systemName: "eyeglasses")
+                            .foregroundColor(filterPrivate ? .white : .primary)
+                            .frame(width: 38, height: 38)
+                            .background(filterPrivate ? Theme.accent : Color(.secondarySystemBackground))
+                            .clipShape(Circle())
+                    }
+                }.padding(.horizontal, 16).padding(.vertical, 10)
+                ScrollView {
+                    LazyVGrid(columns: cols, spacing: 14) {
+                        ForEach(shown, id: \.1.id) { i, tab in
+                            VStack(alignment: .leading, spacing: 0) {
+                                HStack(spacing: 6) {
+                                    FaviconView(urlString: tab.url.isEmpty ? nil : "https://\(URL(string: tab.url)?.host ?? "")/favicon.ico", size: 15)
+                                    Text(tab.title.isEmpty ? (tab.url.isEmpty ? "新标签页" : (URL(string: tab.url)?.host ?? tab.url)) : tab.title)
+                                        .font(.caption.bold()).lineLimit(1)
+                                    Spacer()
+                                    Button { store.closeTab(i) } label: {
+                                        Image(systemName: "xmark").font(.caption2.bold()).foregroundColor(.secondary)
+                                            .frame(width: 22, height: 22)
+                                            .background(Color(.secondarySystemBackground)).clipShape(Circle())
+                                    }
+                                }.padding(9)
+                                ZStack {
+                                    if let d = store.snapshots[tab.id.uuidString], let img = UIImage(data: d) {
+                                        Image(uiImage: img).resizable().scaledToFill()
+                                    } else {
+                                        Color(.secondarySystemBackground)
+                                        VStack(spacing: 6) {
+                                            Image("OrangeLogo").resizable().scaledToFit().frame(width: 44, height: 44)
+                                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                                            Text(tab.isPrivate ? "无痕标签" : "新标签页").font(.caption2).foregroundColor(.secondary)
+                                        }
+                                    }
+                                }.frame(height: 150).clipped()
                             }
-                            HStack(spacing: 4) {
-                                if tab.isPrivate {
-                                    Label("无痕", systemImage: "eyeglasses").font(.caption2).foregroundColor(.secondary)
-                                }
-                                Text(tab.url.isEmpty ? "about:blank" : tab.url)
-                                    .font(.caption2).foregroundColor(.secondary).lineLimit(2)
-                            }
-                            Spacer(minLength: 18)
+                            .background(Color(.systemBackground))
+                            .clipShape(RoundedRectangle(cornerRadius: 16))
+                            .shadow(color: .black.opacity(0.07), radius: 5, y: 2)
+                            .overlay(RoundedRectangle(cornerRadius: 16)
+                                .stroke(i == store.data.activeTab ? Theme.accent : Color.clear, lineWidth: 2.5))
+                            .contentShape(Rectangle())
+                            .onTapGesture { store.switchTab(i); dismiss() }
                         }
-                        .padding(12).frame(height: 110, alignment: .topLeading)
-                        .background(Color(.secondarySystemBackground))
-                        .clipShape(RoundedRectangle(cornerRadius: 14))
-                        .overlay(RoundedRectangle(cornerRadius: 14)
-                            .stroke(i == store.data.activeTab ? Theme.accent : Color.clear, lineWidth: 2))
-                        .contentShape(Rectangle())
-                        .onTapGesture { store.switchTab(i); dismiss() }
-                    }
-                }.padding(16)
-            }
-            .navigationTitle("标签页 (\(store.data.tabs.count))")
-            .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button { store.newTab(isPrivate: true); dismiss() } label: {
-                        Label("无痕", systemImage: "eyeglasses")
-                    }
+                    }.padding(16)
                 }
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button { store.newTab(); dismiss() } label: { Image(systemName: "plus") }
-                }
+                HStack {
+                    Spacer()
+                    Button { store.newTab(isPrivate: filterPrivate); dismiss() } label: {
+                        Image(systemName: "plus").font(.title3.bold()).foregroundColor(.white)
+                            .frame(width: 48, height: 48).background(Theme.accent).clipShape(Circle())
+                            .shadow(color: Theme.accent.opacity(0.35), radius: 6, y: 3)
+                    }
+                    Spacer()
+                    Button("完成") { dismiss() }.font(.subheadline.bold()).foregroundColor(Theme.accent)
+                        .frame(width: 60, alignment: .trailing)
+                }.padding(.horizontal, 16).padding(.vertical, 10)
+                    .background(.ultraThinMaterial)
             }
+            .background(Theme.warm)
+            .navigationTitle("\(store.data.tabs.count) 个标签页")
+            .navigationBarTitleDisplayMode(.inline)
         }
+        .onAppear { store.captureSnapshot() }
     }
 }
 
