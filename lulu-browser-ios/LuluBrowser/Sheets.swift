@@ -343,8 +343,14 @@ struct SettingsSheet: View {
                     if cleared { Text("已清除").font(.caption).foregroundColor(.green) }
                 }
                 Section("关于") {
-                    LabeledContent("版本", value: "1.1.0")
+                    LabeledContent("橘子浏览器", value: "1.1.0 (4)")
                     LabeledContent("内核", value: "WebKit")
+                    NavigationLink("隐私说明") {
+                        ScrollView {
+                            Text("橘子浏览器重视你的隐私。\n\n• 浏览历史、收藏夹、脚本与下载记录仅保存在本机。\n• 无痕标签不记录历史，关闭后清除其网站数据。\n• 谷歌同步为可选功能，开启后收藏夹与脚本经加密连接同步至你的 Google Drive 应用数据区，我们不收集、不出售你的数据。\n• 网页翻译会将页面文本发送至你选择的翻译服务（谷歌/微软/AI 接口）以完成翻译。\n• 相机、麦克风、相册权限仅在你使用扫码、语音搜索、保存视频时请求。\n• 你可随时在设置中清除历史、缓存与 Cookie。")
+                                .padding().frame(maxWidth: .infinity, alignment: .leading)
+                        }.navigationTitle("隐私说明")
+                    }
                 }
             }
             .navigationTitle("设置")

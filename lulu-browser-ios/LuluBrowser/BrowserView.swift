@@ -216,7 +216,7 @@ struct BrowserView: View {
                         .frame(width: 24, height: 24)
                     Text("\(store.data.tabs.count)").font(.caption.bold()).foregroundColor(.primary)
                 }.frame(maxWidth: .infinity).frame(height: 44)
-            }
+            }.accessibilityLabel("标签页 \(store.data.tabs.count) 个")
             toolBtn("ellipsis", true) { sheet = .menu }
         }
         .padding(.horizontal, 10).padding(.top, 6).padding(.bottom, 2)
