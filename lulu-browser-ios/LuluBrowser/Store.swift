@@ -9,6 +9,10 @@ import WebKit
     @Published var canForward = false
     @Published var menuCommands: [(script: String, title: String)] = []
     @Published var consoleLog: [String] = []
+    @Published var videos: [FoundVideo] = []
+    @Published var sniffEnabled: Bool = UserDefaults.standard.bool(forKey: "sniffEnabled") {
+        didSet { UserDefaults.standard.set(sniffEnabled, forKey: "sniffEnabled") }
+    }
     weak var webView: WKWebView?
     private var file: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("lulu.json")

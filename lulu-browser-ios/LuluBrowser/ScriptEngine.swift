@@ -33,6 +33,7 @@ enum ScriptEngine {
     @MainActor static func install(into wv: WKWebView, url: URL, store: Store) {
         let cc = wv.configuration.userContentController
         cc.removeAllUserScripts()
+        if store.sniffEnabled { cc.addUserScript(WKUserScript(source: VideoSniffer.js, injectionTime: .atDocumentStart, forMainFrameOnly: false)) }
         store.menuCommands = []
         for s in store.data.scripts where s.enabled && s.applies(to: url) {
             let prefix = s.name + "::"
@@ -66,6 +67,11 @@ final class GMHandler: NSObject, WKScriptMessageHandler {
                 }
             case "log":
                 store.consoleLog.append("[\(body["script"] ?? "")] \(body["message"] ?? "")")
+            case "video":
+                if let u = body["url"] as? String, !store.videos.contains(where: { $0.url == u }) {
+                    let v = FoundVideo(url: u, kind: body["kind"] as? String ?? "video", playing: body["playing"] as? Bool ?? false)
+                    if v.playing { store.videos.insert(v, at: 0) } else { store.videos.append(v) }
+                }
             case "xhr":
                 await xhr(body, store: store)
             default: break

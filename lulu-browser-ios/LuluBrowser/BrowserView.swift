@@ -9,7 +9,7 @@ struct BrowserView: View {
     @EnvironmentObject var store: Store
     @State var sheet: SheetKind?
     @State var showQuick = false
-    enum SheetKind: Identifiable { case tabs, bookmarks, scripts, menu; var id: Int { hashValue } }
+    enum SheetKind: Identifiable { case tabs, bookmarks, scripts, menu, videos; var id: Int { hashValue } }
     var runningCount: Int {
         guard let u = store.activeURL else { return 0 }
         return store.data.scripts.filter { $0.enabled && $0.applies(to: u) }.count
@@ -32,6 +32,7 @@ struct BrowserView: View {
             case .bookmarks: BookmarksSheet().environmentObject(store)
             case .scripts: ScriptsSheet().environmentObject(store)
             case .menu: MenuSheet().environmentObject(store)
+            case .videos: VideosSheet().environmentObject(store)
             }
         }
         .animation(.spring(response: 0.35, dampingFraction: 0.85), value: store.progress)
@@ -107,6 +108,20 @@ struct BrowserView: View {
             }.frame(maxWidth: .infinity)
             toolBtn("square.on.square", "标签", true) { sheet = .tabs }
             toolBtn(store.isBookmarked ? "star.fill" : "star", "收藏", true) { store.toggleBookmark() }
+            Button { sheet = .videos } label: {
+                VStack(spacing: 2) {
+                    Image(systemName: "film").font(.title3)
+                        .overlay(alignment: .topTrailing) {
+                            if !store.videos.isEmpty {
+                                Text("\(store.videos.count)").font(.caption2.bold()).foregroundColor(.white)
+                                    .padding(.horizontal, 5).padding(.vertical, 1)
+                                    .background(Color.red).clipShape(Capsule())
+                                    .offset(x: 12, y: -8)
+                            }
+                        }
+                    Text("视频").font(.caption2)
+                }.frame(maxWidth: .infinity).frame(height: 46)
+            }
             toolBtn("ellipsis", "菜单", true) { sheet = .menu }
         }
         .padding(.horizontal, 8).padding(.top, 8).padding(.bottom, 4)
