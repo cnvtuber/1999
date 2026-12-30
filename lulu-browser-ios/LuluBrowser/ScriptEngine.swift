@@ -43,6 +43,15 @@ enum ScriptEngine {
             cc.addUserScript(WKUserScript(source: shim(scriptName: s.name, values: vals), injectionTime: .atDocumentStart, forMainFrameOnly: false))
             cc.addUserScript(WKUserScript(source: s.code, injectionTime: time, forMainFrameOnly: false))
         }
+        for ext in store.data.extensions where ext.enabled && !ext.contentJS.isEmpty {
+            let applies = ext.matches.contains { UserScript.glob($0, url.absoluteString) }
+            if applies {
+                cc.addUserScript(WKUserScript(source: ExtensionInstaller.chromeShim(extID: ext.extID),
+                                              injectionTime: .atDocumentStart, forMainFrameOnly: false))
+                cc.addUserScript(WKUserScript(source: ext.contentJS,
+                                              injectionTime: .atDocumentEnd, forMainFrameOnly: false))
+            }
+        }
     }
 }
 

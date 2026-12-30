@@ -74,6 +74,7 @@ struct Persisted: Codable {
     var history: [HistoryItem] = []
     var downloads: [DownloadItem] = []
     var shortcuts: [Shortcut] = []
+    var extensions: [BrowserExtension] = []
     init() {}
     init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
@@ -86,6 +87,7 @@ struct Persisted: Codable {
         history = try c.decodeIfPresent([HistoryItem].self, forKey: .history) ?? []
         downloads = try c.decodeIfPresent([DownloadItem].self, forKey: .downloads) ?? []
         shortcuts = try c.decodeIfPresent([Shortcut].self, forKey: .shortcuts) ?? []
+        extensions = try c.decodeIfPresent([BrowserExtension].self, forKey: .extensions) ?? []
         // 清理旧版本默认固定网页
         bookmarks.removeAll { $0.url.contains("haijiao.com") && $0.title == "海角" }
         for i in tabs.indices where tabs[i].url.contains("haijiao.com/home") { tabs[i].url = ""; tabs[i].title = "" }

@@ -152,6 +152,7 @@ struct MenuSheet: View {
                         item("arrow.down.circle", "下载") { open(.downloads) }
                         item("bolt", "油猴脚本") { open(.scripts) }
                         item("film", "视频嗅探") { open(.videos) }
+                        item("puzzlepiece.extension", "扩展") { open(.extensions) }
                         item("gearshape", "设置") { open(.settings) }
                     }
                     List {

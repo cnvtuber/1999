@@ -54,7 +54,7 @@ struct BrowserView: View {
     @State var findText = ""
     @State var showShare = false
     @FocusState var addressFocused: Bool
-    enum SheetKind: Identifiable { case tabs, bookmarks, scripts, menu, videos, history, downloads, settings
+    enum SheetKind: Identifiable { case tabs, bookmarks, scripts, menu, videos, history, downloads, settings, extensions
         var id: Int { hashValue } }
     var body: some View {
         VStack(spacing: 0) {
@@ -88,6 +88,7 @@ struct BrowserView: View {
             case .history: HistorySheet().environmentObject(store)
             case .downloads: DownloadsSheet().environmentObject(store)
             case .settings: SettingsSheet().environmentObject(store)
+            case .extensions: ExtensionsSheet().environmentObject(store)
             }
         }
         .onChange(of: store.findRequested) { v in if v { showFind = true; store.findRequested = false } }
