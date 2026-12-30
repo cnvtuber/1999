@@ -197,7 +197,6 @@ struct BrowserView: View {
                 if store.isNewTabPage {
                     NewTabPage(onOpen: { store.navigate($0) }, openSheet: { sheet = $0 }).environmentObject(store)
                         .id(store.activeTab?.id)
-                        .transition(.opacity.combined(with: .scale(scale: 0.985)).combined(with: .offset(y: 8)))
                 }
                 if editing {
                     let sug = store.suggestions(store.address)
@@ -472,9 +471,7 @@ struct NewTabPage: View {
                     .frame(width: 64, height: 64)
                     .clipShape(RoundedRectangle(cornerRadius: 18))
                     .shadow(color: Theme.accent.opacity(0.25), radius: 10, y: 4)
-                    .softAppear(delay: 0.02)
                 Text("橘子浏览器").font(.system(size: 22, weight: .bold)).foregroundColor(.primary)
-                    .softAppear(delay: 0.07)
                 HStack(spacing: 9) {
                     Image(systemName: "magnifyingglass").foregroundColor(.secondary)
                     TextField("搜索或输入网址", text: $query)
@@ -488,7 +485,6 @@ struct NewTabPage: View {
                 .background(Theme.card).clipShape(Capsule())
                 .overlay(Capsule().stroke(Color(.separator).opacity(0.45), lineWidth: 1))
                 .shadow(color: .black.opacity(0.07), radius: 8, y: 3)
-                .softAppear(delay: 0.12)
                 if store.isPrivate {
                     Label("无痕模式：不记录历史，关闭即清除", systemImage: "eyeglasses")
                         .font(.caption).foregroundColor(.secondary)
@@ -506,7 +502,7 @@ struct NewTabPage: View {
                             .background(Theme.card).clipShape(RoundedRectangle(cornerRadius: 14))
                             .overlay(RoundedRectangle(cornerRadius: 14)
                                 .stroke(Theme.accent.opacity(0.45), style: StrokeStyle(lineWidth: 1, dash: [5, 4])))
-                    }.buttonStyle(SoftCardButtonStyle()).softAppear(delay: 0.18)
+                    }.buttonStyle(SoftCardButtonStyle())
                 } else {
                 LazyVGrid(columns: cols, spacing: 16) {
                     ForEach(store.data.shortcuts) { s in
@@ -540,7 +536,6 @@ struct NewTabPage: View {
                         }.frame(width: 68).contentShape(Rectangle())
                     }.buttonStyle(SoftCardButtonStyle())
                 }
-                .softAppear(delay: 0.18)
                 .animation(.orangeSpring, value: store.data.shortcuts.map(\.id))
                 }
                 // 快捷卡片
@@ -550,7 +545,6 @@ struct NewTabPage: View {
                     card("eyeglasses", "无痕") { store.newTab(isPrivate: true) }
                     card("arrow.down.circle.fill", "下载") { openSheet(.downloads) }
                 }
-                .softAppear(delay: 0.24)
                 if !store.data.history.isEmpty && !store.isPrivate {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("最近访问").font(.headline)
@@ -572,7 +566,6 @@ struct NewTabPage: View {
                             .transition(.opacity.combined(with: .offset(y: 8)))
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading)
-                    .softAppear(delay: 0.30)
                     .transition(.opacity.combined(with: .offset(y: 10)))
                 }
                 Spacer()

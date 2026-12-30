@@ -591,7 +591,7 @@ struct SettingsSheet: View {
                     }
                 }
                 Section("关于") {
-                    LabeledContent("橘子浏览器", value: "1.1.22 (26)")
+                    LabeledContent("橘子浏览器", value: "1.1.23 (27)")
                     LabeledContent("内核", value: "WebKit")
                     NavigationLink("隐私说明") {
                         ScrollView {
