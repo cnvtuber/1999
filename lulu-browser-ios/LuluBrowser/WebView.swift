@@ -96,6 +96,15 @@ final class TabCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         }
     }
     func webView(_ wv: WKWebView, didFinish n: WKNavigation!) {
+        // 长按图片时记下图片地址，供「谷歌搜图」菜单用
+        wv.evaluateJavaScript("""
+        (function(){if(window.__orangeCtxHook)return;window.__orangeCtxHook=1;
+        document.addEventListener('contextmenu',function(e){
+          var t=e.target,img=t&&t.closest?t.closest('img'):null;
+          if(!img&&e.clientX!=null){var el=document.elementFromPoint(e.clientX,e.clientY);
+            img=el&&el.closest?el.closest('img'):null;}
+          window.__orangeCtxImg=img?(img.currentSrc||img.src||''):'';},true);})()
+        """, completionHandler: nil)
         sync(wv, record: true)
         if isActive { store.applyFont(); store.captureSnapshot() }
     }
@@ -125,27 +134,45 @@ final class TabCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
     func webView(_ wv: WKWebView, contextMenuConfigurationForElement elementInfo: WKContextMenuElementInfo,
                  completionHandler: @escaping (UIContextMenuConfiguration?) -> Void) {
-        guard let link = elementInfo.linkURL else { completionHandler(nil); return }
+        let link = elementInfo.linkURL
         let store = self.store
         let priv = store.data.tabs.first { $0.id == tabID }?.isPrivate ?? false
-        let cfg = UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
-            let open = UIAction(title: "在新标签页打开", image: UIImage(systemName: "plus.square.on.square")) { _ in
-                Task { @MainActor in store.newTab(link.absoluteString, isPrivate: priv) }
+        wv.evaluateJavaScript("window.__orangeCtxImg||''") { v, _ in
+            let img = (v as? String).flatMap { $0.hasPrefix("http") ? $0 : nil }
+            guard link != nil || img != nil else { completionHandler(nil); return }
+            let cfg = UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
+                var items: [UIMenuElement] = []
+                if let img {
+                    items.append(UIAction(title: "谷歌搜图", image: UIImage(systemName: "camera.viewfinder")) { _ in
+                        let enc = img.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? img
+                        Task { @MainActor in
+                            store.newTab("https://lens.google.com/uploadbyurl?url=\(enc)", isPrivate: priv)
+                        }
+                    })
+                    items.append(UIAction(title: "复制图片地址", image: UIImage(systemName: "photo")) { _ in
+                        UIPasteboard.general.string = img
+                    })
+                }
+                if let link {
+                    items.append(UIAction(title: "在新标签页打开", image: UIImage(systemName: "plus.square.on.square")) { _ in
+                        Task { @MainActor in store.newTab(link.absoluteString, isPrivate: priv) }
+                    })
+                    items.append(UIAction(title: "复制链接", image: UIImage(systemName: "doc.on.doc")) { _ in
+                        UIPasteboard.general.string = link.absoluteString
+                    })
+                    items.append(UIAction(title: "下载链接", image: UIImage(systemName: "arrow.down.circle")) { _ in
+                        Task { @MainActor in store.startDownload(link) }
+                    })
+                    items.append(UIAction(title: "分享链接", image: UIImage(systemName: "square.and.arrow.up")) { _ in
+                        let vc = UIActivityViewController(activityItems: [link], applicationActivities: nil)
+                        UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+                            .first?.windows.first?.rootViewController?.present(vc, animated: true)
+                    })
+                }
+                return UIMenu(title: img ?? link?.absoluteString ?? "", children: items)
             }
-            let copy = UIAction(title: "复制链接", image: UIImage(systemName: "doc.on.doc")) { _ in
-                UIPasteboard.general.string = link.absoluteString
-            }
-            let dl = UIAction(title: "下载链接", image: UIImage(systemName: "arrow.down.circle")) { _ in
-                Task { @MainActor in store.startDownload(link) }
-            }
-            let share = UIAction(title: "分享链接", image: UIImage(systemName: "square.and.arrow.up")) { _ in
-                let vc = UIActivityViewController(activityItems: [link], applicationActivities: nil)
-                UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-                    .first?.windows.first?.rootViewController?.present(vc, animated: true)
-            }
-            return UIMenu(title: link.absoluteString, children: [open, copy, dl, share])
+            completionHandler(cfg)
         }
-        completionHandler(cfg)
     }
     func webView(_ wv: WKWebView, runJavaScriptAlertPanelWithMessage m: String,
                  initiatedByFrame f: WKFrameInfo, completionHandler: @escaping () -> Void) { completionHandler() }
