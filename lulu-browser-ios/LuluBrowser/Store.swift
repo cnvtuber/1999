@@ -34,7 +34,7 @@ enum SearchEngine: String, CaseIterable, Identifiable {
         didSet { UserDefaults.standard.set(sniffEnabled, forKey: "sniffEnabled") }
     }
     @Published var desktopMode: Bool = UserDefaults.standard.bool(forKey: "desktopMode") {
-        didSet { UserDefaults.standard.set(desktopMode, forKey: "desktopMode"); applyUA(); webView?.reload() }
+        didSet { UserDefaults.standard.set(desktopMode, forKey: "desktopMode"); applyDesktopMode() }
     }
     @Published var fontScale: Double = UserDefaults.standard.object(forKey: "fontScale") as? Double ?? 1.0 {
         didSet { UserDefaults.standard.set(fontScale, forKey: "fontScale"); applyFont() }
@@ -106,6 +106,8 @@ enum SearchEngine: String, CaseIterable, Identifiable {
         guard let tab = activeTab else { return nil }
         if let wv = tabWebViews[tab.id] { return wv }
         let cfg = WKWebViewConfiguration()
+        // 桌面版必须在建 WebView 前就设桌面内容模式，光换 UA 字符串站点仍按手机视口排版
+        cfg.defaultWebpagePreferences.preferredContentMode = desktopMode ? .desktop : .mobile
         cfg.allowsInlineMediaPlayback = true
         cfg.mediaTypesRequiringUserActionForPlayback = []
         if tab.isPrivate { cfg.websiteDataStore = .nonPersistent() }
@@ -433,10 +435,52 @@ address = displayAddress
         }
         return Array(out.prefix(6)).map { (title: $0.0, url: $0.1, icon: $0.2) }
     }
+    // 真桌面 UA（Mac Safari，无 Mobile 标记）。WKWebView 是 WebKit 引擎，
+    // 不发送 Sec-CH-UA 客户端提示头，站点只能靠 UA 判断；JS 侧 userAgentData 由注入脚本伪造。
+    static let desktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
+    // m./mobile. 跳 www 失败时回退原地址，避免 www 不存在的站打不开
+    var desktopFallback: [UUID: URL] = [:]
     func applyUA() {
-        for wv in tabWebViews.values { wv.customUserAgent = desktopMode
-            ? "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
-            : nil }
+        for wv in tabWebViews.values {
+            wv.customUserAgent = desktopMode ? Self.desktopUA : nil
+            wv.configuration.defaultWebpagePreferences.preferredContentMode = desktopMode ? .desktop : .mobile
+        }
+    }
+    // 切换桌面/手机版：换 UA+内容模式、清 HTTP 缓存（不清 Cookie/登录态）、
+    // 从源站重载。旧版只换 UA 再普通 reload，缓存里的手机版 HTML 和
+    // viewport=device-width 响应式布局让很多站开了桌面版还是手机版。
+    func applyDesktopMode() {
+        applyUA()
+        injectionRevision += 1 // 让脚本缓存失效，下次导航带上/去掉桌面伪造脚本
+        guard let wv = webView, let tab = activeTab else { return }
+        let types: Set<String> = [WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache]
+        var stores = [WKWebsiteDataStore.default()]
+        for v in tabWebViews.values {
+            let s = v.configuration.websiteDataStore
+            if !stores.contains(where: { $0 === s }) { stores.append(s) }
+        }
+        URLCache.shared.removeAllCachedResponses()
+        let group = DispatchGroup()
+        for s in stores { group.enter(); s.removeData(ofTypes: types, modifiedSince: .distantPast) { group.leave() } }
+        group.notify(queue: .main) { [weak self] in
+            guard let self, self.webView === wv else { return }
+            // 桌面版且当前在 m./mobile. 子域名：直接去 www. 桌面站，失败由导航回调回退
+            if self.desktopMode, let u = wv.url, let host = u.host,
+               host.hasPrefix("m.") || host.hasPrefix("mobile."),
+               var c = URLComponents(url: u, resolvingAgainstBaseURL: false) {
+                c.host = "www." + String(host.drop(while: { $0 != "." }).dropFirst())
+                if let target = c.url, target != u {
+                    self.desktopFallback[tab.id] = u
+                    ScriptEngine.install(into: wv, url: target, store: self)
+                    wv.load(URLRequest(url: target, cachePolicy: .reloadIgnoringLocalCacheData))
+                    return
+                }
+            }
+            if let u = wv.url, u.scheme == "http" || u.scheme == "https" {
+                ScriptEngine.install(into: wv, url: u, store: self)
+                wv.reloadFromOrigin()
+            }
+        }
     }
     func applyFont() {
         let pct = Int(fontScale * 100)

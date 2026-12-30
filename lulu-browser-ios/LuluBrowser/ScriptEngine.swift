@@ -2,6 +2,34 @@ import Foundation
 import WebKit
 
 enum ScriptEngine {
+    // 桌面版强制桌面布局：很多站不看 UA，只按 viewport 宽度/触摸/平台判断手机版。
+    // 改 viewport meta 为 1280 让响应式站走桌面断点（innerWidth 随之变 1280），
+    // 同时伪造 navigator/screen/touch/userAgentData，JS 探测也认桌面。
+    static let desktopJS = """
+    (function(){if(window.__orangeDesktop)return;window.__orangeDesktop=1;
+    var UA='Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15';
+    function def(o,k,v){try{Object.defineProperty(o,k,{get:function(){return v},configurable:true})}catch(e){}}
+    def(navigator,'userAgent',UA);def(navigator,'appVersion',UA.slice(8));
+    def(navigator,'platform','MacIntel');def(navigator,'vendor','Apple Computer, Inc.');
+    def(navigator,'maxTouchPoints',0);
+    try{delete window.ontouchstart}catch(e){}
+    if(navigator.userAgentData){var uad={brands:[{brand:'Safari',version:'17'}],mobile:false,platform:'macOS',
+      getHighEntropyValues:function(){return Promise.resolve({brands:this.brands,mobile:false,platform:'macOS',platformVersion:'14.4.0',architecture:'arm',bitness:'64',model:'',uaFullVersion:'17.4'})},
+      toJSON:function(){return{brands:this.brands,mobile:false,platform:'macOS'}}};def(navigator,'userAgentData',uad);}
+    def(screen,'width',1440);def(screen,'height',900);def(screen,'availWidth',1440);def(screen,'availHeight',860);
+    var mm=window.matchMedia.bind(window);
+    window.matchMedia=function(q){try{var s=String(q)
+      .replace(/\\(pointer:\\s*coarse\\)/gi,'(pointer: coarse) and (pointer: fine)')
+      .replace(/\\(hover:\\s*none\\)/gi,'(hover: none) and (hover: hover)');return mm(s)}catch(e){return mm(q)}};
+    function fixViewport(){try{var m=document.querySelector('meta[name="viewport"]');
+      if(!m){m=document.createElement('meta');m.name='viewport';(document.head||document.documentElement).appendChild(m)}
+      var c='width=1280, initial-scale=1';if(m.getAttribute('content')!==c)m.setAttribute('content',c)}catch(e){}}
+    fixViewport();
+    var obs=null;try{obs=new MutationObserver(fixViewport);
+      obs.observe(document.documentElement,{childList:true,subtree:true})}catch(e){}
+    document.addEventListener('DOMContentLoaded',function(){fixViewport();
+      setTimeout(function(){fixViewport();if(obs)obs.disconnect()},1500)});})();
+    """
     static func shim(scriptName: String, values: [String: String]) -> String {
         let json = (try? JSONSerialization.data(withJSONObject: values)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
         let name = scriptName.replacingOccurrences(of: "'", with: "\\'")
@@ -40,7 +68,7 @@ enum ScriptEngine {
     @MainActor static func install(into wv: WKWebView, url: URL, store: Store) {
         let applicable = store.data.scripts.filter { $0.enabled && $0.applies(to: url) }.map { $0.id.uuidString }
         let isStorePage = url.host == "chromewebstore.google.com"
-        let key = "\(store.injectionRevision)|\(store.sniffEnabled)|\(applicable.joined(separator: ","))|\(isStorePage)|\(store.nativeExtKeys.sorted().joined(separator: ","))"
+        let key = "\(store.injectionRevision)|\(store.sniffEnabled)|\(store.desktopMode)|\(applicable.joined(separator: ","))|\(isStorePage)|\(store.nativeExtKeys.sorted().joined(separator: ","))"
         let cc = wv.configuration.userContentController
         cc.removeAllUserScripts()
         if key == cacheKey {
@@ -50,6 +78,8 @@ enum ScriptEngine {
         }
         var built: [WKUserScript] = []
         func add(_ sc: WKUserScript) { built.append(sc); cc.addUserScript(sc) }
+        // 桌面版伪造脚本最先注入，用户脚本/扩展看到的也是桌面环境
+        if store.desktopMode { add(WKUserScript(source: Self.desktopJS, injectionTime: .atDocumentStart, forMainFrameOnly: false)) }
         if store.sniffEnabled { add(WKUserScript(source: VideoSniffer.js, injectionTime: .atDocumentStart, forMainFrameOnly: false)) }
         store.menuCommands = []
         for s in store.data.scripts where s.enabled && s.applies(to: url) {

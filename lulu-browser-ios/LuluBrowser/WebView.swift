@@ -151,6 +151,15 @@ final class TabCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
     func webView(_ wv: WKWebView, didCommit n: WKNavigation!) { sync(wv, record: false) }
     func webView(_ wv: WKWebView, didFail n: WKNavigation!, withError e: Error) { sync(wv, record: false) }
+    func webView(_ wv: WKWebView, didFailProvisionalNavigation n: WKNavigation!, withError e: Error) {
+        // 桌面版 m.→www. 跳转失败（www 不存在）：回退原 m. 地址，桌面伪造脚本照样生效
+        Task { @MainActor in
+            if let orig = store.desktopFallback.removeValue(forKey: tabID) {
+                ScriptEngine.install(into: wv, url: orig, store: store)
+                wv.load(URLRequest(url: orig, cachePolicy: .reloadIgnoringLocalCacheData))
+            } else { sync(wv, record: false) }
+        }
+    }
     func webView(_ wv: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         if action.targetFrame == nil, let u = action.request.url,
