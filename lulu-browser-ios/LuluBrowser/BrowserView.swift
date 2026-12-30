@@ -92,6 +92,10 @@ struct BrowserView: View {
             }
         }
         .onChange(of: store.findRequested) { v in if v { showFind = true; store.findRequested = false } }
+        .sheet(item: Binding(get: { store.playingURL.map { PlayerItem(url: $0) } },
+                             set: { store.playingURL = $0?.url })) { item in
+            PlayerSheet(url: item.url)
+        }
         .sheet(isPresented: $showShare) {
             if let u = store.activeURL { ShareSheet(items: [u]) }
         }
@@ -363,3 +367,5 @@ struct NewTabPage: View {
         return "https://\(host)/favicon.ico"
     }
 }
+
+struct PlayerItem: Identifiable { var url: URL; var id: String { url.absoluteString } }

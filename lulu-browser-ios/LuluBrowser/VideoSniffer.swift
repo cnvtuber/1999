@@ -74,7 +74,7 @@ struct VideosSheet: View {
                         HStack(spacing: 6) {
                             Text(v.kind.uppercased()).font(.caption.bold()).foregroundColor(.white)
                                 .padding(.horizontal, 8).padding(.vertical, 3)
-                                .background(Theme.grad).clipShape(Capsule())
+                                .background(Theme.accent).clipShape(Capsule())
                             if v.playing {
                                 Text("正在播放").font(.caption.bold()).foregroundColor(.white)
                                     .padding(.horizontal, 8).padding(.vertical, 3)
@@ -100,7 +100,7 @@ struct VideosSheet: View {
             .navigationTitle("视频嗅探（\(store.videos.count)）")
             .toolbar { Button("清空") { store.videos = [] } }
             .sheet(item: $playing) { v in
-                if let u = URL(string: v.url) { VideoPlayer(player: AVPlayer(url: u)).ignoresSafeArea() }
+                if let u = URL(string: v.url) { PlayerSheet(url: u) }
             }
         }
     }
@@ -160,5 +160,46 @@ final class Downloader: NSObject, URLSessionDownloadDelegate {
     }
     func urlSession(_ s: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         if let error { cont?.resume(throwing: error); cont = nil }
+    }
+}
+
+struct NativePlayerView: UIViewControllerRepresentable {
+    var url: URL
+    var rate: Float = 1.0
+    func makeUIViewController(context: Context) -> AVPlayerViewController {
+        let vc = AVPlayerViewController()
+        let player = AVPlayer(url: url)
+        player.allowsExternalPlayback = true
+        vc.player = player
+        vc.allowsPictureInPicturePlayback = true
+        vc.canStartPictureInPictureAutomaticallyFromInline = true
+        vc.showsPlaybackControls = true
+        player.play()
+        return vc
+    }
+    func updateUIViewController(_ vc: AVPlayerViewController, context: Context) { vc.player?.rate = rate }
+}
+
+struct PlayerSheet: View {
+    var url: URL
+    @State var rate: Float = 1.0
+    var body: some View {
+        VStack(spacing: 0) {
+            NativePlayerView(url: url, rate: rate).ignoresSafeArea(edges: .top)
+            HStack(spacing: 10) {
+                Text("倍速").font(.caption).foregroundColor(.secondary)
+                ForEach([Float(0.5), 1.0, 1.25, 1.5, 2.0], id: \.self) { r in
+                    Button("\(r == 1.0 ? "1" : String(format: "%g", r))x") { rate = r }
+                        .font(.caption.bold())
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(rate == r ? Theme.accent : Color(.secondarySystemBackground))
+                        .foregroundColor(rate == r ? .white : .primary)
+                        .clipShape(Capsule())
+                }
+                Spacer()
+                Label("画中画 / AirPlay 在播放器控件里", systemImage: "pip.enter")
+                    .font(.caption2).foregroundColor(.secondary)
+            }.padding(12)
+        }
     }
 }

@@ -43,6 +43,7 @@ enum SearchEngine: String, CaseIterable, Identifiable {
     }
     @Published var googleSync = GoogleSync()
     @Published var findRequested = false
+    @Published var playingURL: URL?
     @Published var isTranslated = false
     @Published var translateLang: String = UserDefaults.standard.string(forKey: "translateLang") ?? "zh-CN" {
         didSet { UserDefaults.standard.set(translateLang, forKey: "translateLang") }
@@ -97,6 +98,7 @@ enum SearchEngine: String, CaseIterable, Identifiable {
             t = looksURL ? "https://" + t : searchEngine.url(t)
         }
         guard let url = URL(string: t) else { return }
+        if url.path.lowercased().hasSuffix(".m3u8") { playingURL = url; return }
         if data.tabs.indices.contains(data.activeTab) { data.tabs[data.activeTab].url = t }
         address = url.host ?? t; save(); load(url)
     }
