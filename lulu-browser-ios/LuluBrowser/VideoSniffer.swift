@@ -10,7 +10,7 @@ enum VideoSniffer {
     (function(){
       if (window.__luluSniff) return; window.__luluSniff = true;
       const seen = new Set();
-      const re = /\\.(mp4|m3u8|webm|mov|m4v|flv)(\\?|#|$)/i;
+      const re = /\\.(mp4|m3u8|ts|webm|mov|m4v|flv)(\\?|#|$)/i;
       function report(u, playing){
         try{
           if(!u || typeof u !== 'string') return;
@@ -126,8 +126,9 @@ ProgressView(value: progress).tint(.orange)
         guard let u = URL(string: v.url) else { return }
         message = "下载中…"; progress = 0; progressLabel = ""
         do {
-            let dest: URL
+            var dest: URL
             var note = ""
+            var albumEligible = true
             if v.kind == "m3u8" {
                 let progressB = $progress, labelB = $progressLabel
                 let r = try await HLSDownloader.download(u, referer: store.activeURL?.absoluteString) { p, label in
@@ -145,6 +146,29 @@ ProgressView(value: progress).tint(.orange)
                 dest = docs.appendingPathComponent(name)
                 try? FileManager.default.removeItem(at: dest)
                 try FileManager.default.moveItem(at: tmp, to: dest)
+                // 直链 ts（或伪装成 mp4 的 ts）先转 mp4 再存相册，失败明示原因
+                if v.kind == "ts" || TSRemuxer.isTSFile(dest) {
+                    progressLabel = "ts 转 mp4 中…"
+                    let mp4 = docs.appendingPathComponent(
+                        dest.deletingPathExtension().lastPathComponent + "-converted.mp4")
+                    let progressB = $progress, labelB = $progressLabel
+                    let (ok, why) = await TSRemuxer.convert(inputs: [dest], to: mp4) { p, label in
+                        progressB.wrappedValue = p; labelB.wrappedValue = label
+                    }
+                    if ok {
+                        try? FileManager.default.removeItem(at: dest)
+                        dest = mp4
+                        note += "（ts 已转 mp4）" + why
+                    } else {
+                        albumEligible = false
+                        note += "（ts 转 mp4 失败：\(why)，已保存 ts 到文件）"
+                    }
+                }
+            }
+            if dest.pathExtension.lowercased() == "ts" { albumEligible = false }
+            guard albumEligible else {
+                message = "已保存到文件：\(dest.lastPathComponent)" + note
+                progress = -1; progressLabel = ""; return
             }
             progressLabel = "保存到相册…"
             let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
@@ -157,8 +181,8 @@ ProgressView(value: progress).tint(.orange)
                 }
                 message = "已保存到相册 ✅" + note
             } catch {
-                // ts 等相册不收的格式留在文件里，明示
-                message = "已保存到文件：\(dest.lastPathComponent)（相册不收此格式）" + note
+                // 相册拒绝时明示原因，文件留在文件里
+                message = "存相册失败：\(error.localizedDescription)，已保存到文件：\(dest.lastPathComponent)" + note
             }
         } catch is CancellationError {
             message = "已取消下载"
@@ -277,27 +301,61 @@ enum HLSDownloader {
             if let audioMedia = try? await parseMedia(audioURL, referer: referer), !audioMedia.segs.isEmpty {
                 let audioRaw = docs.appendingPathComponent("lulu-hls-\(stamp)-audio.\(audioMedia.isFMP4 ? "m4a" : "ts")")
                 if (try? await downloadMedia(audioMedia, referer: referer, to: audioRaw) { _, _ in }) != nil {
-                    await progress(0.93, "混流音视频…")
+                    await progress(0.93, "ts 转 mp4 中…")
                     let muxed = docs.appendingPathComponent("lulu-hls-\(stamp)-mux.mp4")
-                    if await mux(video: raw, audio: audioRaw, to: muxed) {
+                    // 音视频都是 ts：手动 remux 合并转 mp4（系统转封装转不动 ts）
+                    if rawExt == "ts" && !audioMedia.isFMP4 {
+                        let (ok, why) = await TSRemuxer.convert(inputs: [raw, audioRaw], to: muxed) { p, label in
+                            progress(0.93 + p * 0.06, label)
+                        }
+                        if ok {
+                            try? FileManager.default.removeItem(at: raw)
+                            try? FileManager.default.removeItem(at: audioRaw)
+                            await progress(1, "完成")
+                            return Result(url: muxed, note: note + "（ts 已转 mp4）" + why)
+                        }
+                        note += "（音视频 ts 转 mp4 失败：\(why)）"
+                    }
+                    let (mok, mwhy) = await mux(video: raw, audio: audioRaw, to: muxed)
+                    if mok {
                         try? FileManager.default.removeItem(at: raw)
                         try? FileManager.default.removeItem(at: audioRaw)
                         await progress(1, "完成")
                         return Result(url: muxed, note: note)
                     }
-                    note += "（音频混流失败，只保存了视频轨）"
+                    note += "（音频混流失败：\(mwhy)，只保存了视频轨）"
                 }
             }
         }
-        // ts/fMP4 尽量转封装成 mp4 存相册；失败保留原文件存文件
-        if rawExt != "mp4" || media.isFMP4 {
+        // ts 手动 remux 转 mp4 存相册（系统转封装转不动 ts）；失败明示原因并保留 ts 存文件
+        if rawExt == "ts" {
+            await progress(0.95, "ts 转 mp4 中…")
+            let mp4 = docs.appendingPathComponent("lulu-hls-\(stamp)-final.mp4")
+            let (ok, why) = await TSRemuxer.convert(inputs: [raw], to: mp4) { p, label in
+                progress(0.95 + p * 0.04, label)
+            }
+            if ok {
+                try? FileManager.default.removeItem(at: raw)
+                await progress(1, "完成")
+                return Result(url: mp4, note: note + "（ts 已转 mp4）" + why)
+            }
+            let (eok, ewhy) = await exportMP4(asset: AVURLAsset(url: raw), to: mp4)
+            if eok {
+                try? FileManager.default.removeItem(at: raw)
+                await progress(1, "完成")
+                return Result(url: mp4, note: note + "（ts 已转 mp4）")
+            }
+            note += "（ts 转 mp4 失败：\(why)；系统转封装也失败：\(ewhy)，已保存 ts 到文件）"
+        } else if media.isFMP4 {
             await progress(0.95, "转封装 mp4…")
             let mp4 = docs.appendingPathComponent("lulu-hls-\(stamp)-final.mp4")
-            if await exportMP4(asset: AVURLAsset(url: raw), to: mp4) {
+            let (eok, ewhy) = await exportMP4(asset: AVURLAsset(url: raw), to: mp4)
+            if eok {
                 try? FileManager.default.removeItem(at: raw)
                 await progress(1, "完成")
                 return Result(url: mp4, note: note)
             }
+            note += "（转 mp4 失败：\(ewhy)，已保存原文件）"
         }
         await progress(1, "完成")
         return Result(url: raw, note: note)
@@ -490,19 +548,29 @@ enum HLSDownloader {
         }
         return nil
     }
-    private static func exportMP4(asset: AVAsset, to dest: URL) async -> Bool {
-        guard let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetPassthrough),
-              session.supportedFileTypes.contains(.mp4) else { return false }
-        try? FileManager.default.removeItem(at: dest)
-        session.outputURL = dest
-        session.outputFileType = .mp4
-        session.shouldOptimizeForNetworkUse = true
-        nonisolated(unsafe) let s = session
-        return await withCheckedContinuation { cont in
-            s.exportAsynchronously { cont.resume(returning: s.status == .completed) }
+    // 返回 (是否成功, 失败原因)，依次试转封装/最高画质/中等画质
+    private static func exportMP4(asset: AVAsset, to dest: URL) async -> (Bool, String) {
+        var lastError = "系统不支持导出 mp4"
+        for preset in [AVAssetExportPresetPassthrough, AVAssetExportPresetHighestQuality,
+                       AVAssetExportPresetMediumQuality] {
+            guard let session = AVAssetExportSession(asset: asset, presetName: preset),
+                  session.supportedFileTypes.contains(.mp4) else { continue }
+            try? FileManager.default.removeItem(at: dest)
+            session.outputURL = dest
+            session.outputFileType = .mp4
+            session.shouldOptimizeForNetworkUse = true
+            nonisolated(unsafe) let s = session
+            let ok: Bool = await withCheckedContinuation { cont in
+                s.exportAsynchronously { cont.resume(returning: s.status == .completed) }
+            }
+            let size = (try? FileManager.default.attributesOfItem(atPath: dest.path))?[.size] as? NSNumber
+            if ok && (size?.int64Value ?? 0) > 0 { return (true, "") }
+            lastError = session.error?.localizedDescription ?? "导出状态 \(session.status.rawValue)"
+            try? FileManager.default.removeItem(at: dest)
         }
+        return (false, lastError)
     }
-    private static func mux(video: URL, audio: URL, to dest: URL) async -> Bool {
+    private static func mux(video: URL, audio: URL, to dest: URL) async -> (Bool, String) {
         let comp = AVMutableComposition()
         let vAsset = AVURLAsset(url: video)
         let aAsset = AVURLAsset(url: audio)
@@ -510,13 +578,631 @@ enum HLSDownloader {
               let aTrack = try? await aAsset.loadTracks(withMediaType: .audio).first,
               let cv = comp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid),
               let ca = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
-        else { return false }
-        guard let vDur = try? await vAsset.load(.duration), let aDur = try? await aAsset.load(.duration) else { return false }
+        else { return (false, "系统读不到音视频轨") }
+        guard let vDur = try? await vAsset.load(.duration), let aDur = try? await aAsset.load(.duration) else { return (false, "系统读不到时长") }
         let duration = CMTimeMinimum(vDur, aDur)
         do {
             try cv.insertTimeRange(CMTimeRange(start: .zero, duration: duration), of: vTrack, at: .zero)
             try ca.insertTimeRange(CMTimeRange(start: .zero, duration: duration), of: aTrack, at: .zero)
-        } catch { return false }
+        } catch { return (false, error.localizedDescription) }
         return await exportMP4(asset: comp, to: dest)
+    }
+}
+
+
+// MARK: - ts 转 mp4（手动 remux，不重编码）
+// iOS 系统 AVAssetExportSession 转封装 MPEG-TS 基本必失败，所以自己解析
+// PAT/PMT/PES，抽 H.264/H.265 + AAC ADTS 样本，写标准 MP4（ftyp/moov/mdat，
+// avcC/hvcC/esds、stts/ctts/stss/stsz/stsc/co64），转好存相册。
+// 样本先流式写临时文件，只记时间戳/大小/偏移，长视频不爆内存。
+// 逻辑已用本地原型对 ffmpeg 生成的 H.264/HEVC ts 实测：转出 mp4 可解码播放。
+enum TSRemuxer {
+    static func isTSFile(_ url: URL) -> Bool {
+        guard let h = try? FileHandle(forReadingFrom: url),
+              let d = (try? h.read(upToCount: 188 * 3)) ?? nil, d.count >= 188 * 2 + 1 else { return false }
+        let b = [UInt8](d)
+        return b[0] == 0x47 && b[188] == 0x47
+    }
+    // 返回 (是否成功, 成功时附注/失败时原因)，失败绝不静默
+    static func convert(inputs: [URL], to dest: URL,
+                        progress: @escaping @MainActor (Double, String) -> Void) async -> (Bool, String) {
+        let job = TSRemuxJob(inputs: inputs, dest: dest, progress: progress)
+        do {
+            let note = try await job.run()
+            // 校验转出的 mp4 真有视频轨，避免把坏文件存进相册
+            let asset = AVURLAsset(url: dest)
+            let tracks = try? await asset.loadTracks(withMediaType: .video)
+            guard let tracks, !tracks.isEmpty else {
+                try? FileManager.default.removeItem(at: dest)
+                return (false, "转出的 mp4 校验失败（无视频轨）")
+            }
+            return (true, note)
+        } catch {
+            try? FileManager.default.removeItem(at: dest)
+            return (false, error.localizedDescription)
+        }
+    }
+}
+
+private struct TSRemuxError: LocalizedError {
+    var msg: String
+    var errorDescription: String? { msg }
+    init(_ m: String) { msg = m }
+}
+
+private struct TSSample { var dts: Int64; var pts: Int64; var offset: Int64; var size: Int; var key: Bool }
+
+private final class TSTrack {
+    var kind: String          // video / audio
+    var codec: String         // h264 / hevc / aac
+    var samples: [TSSample] = []
+    var sps: [UInt8]?; var pps: [UInt8]?; var vps: [UInt8]?
+    var asc: [UInt8]?; var sampleRate = 0; var channels = 0
+    var width = 0; var height = 0
+    var lastDTS: Int64?; var tsOffset: Int64 = 0; var lastDur: Int64
+    init(kind: String, codec: String) {
+        self.kind = kind; self.codec = codec
+        self.lastDur = kind == "video" ? 3000 : 2048
+    }
+}
+
+private struct BitReader {
+    var bytes: [UInt8]; var pos = 0
+    mutating func bit() -> Int {
+        guard pos / 8 < bytes.count else { pos += 1; return 0 }
+        let v = Int((bytes[pos / 8] >> UInt8(7 - pos % 8)) & 1); pos += 1; return v
+    }
+    mutating func bits(_ n: Int) -> Int {
+        var v = 0; for _ in 0..<n { v = (v << 1) | bit() }; return v
+    }
+    mutating func bits64(_ n: Int) -> UInt64 {
+        var v: UInt64 = 0; for _ in 0..<n { v = (v << 1) | UInt64(bit()) }; return v
+    }
+    mutating func ue() -> Int {
+        var z = 0
+        while bit() == 0 { z += 1; if z > 31 { return 0 } }
+        return (1 << z) - 1 + bits(z)
+    }
+    mutating func se() -> Int {
+        let v = ue(); return v % 2 == 1 ? (v + 1) / 2 : -v / 2
+    }
+}
+
+private func rbsp(_ nal: [UInt8]) -> [UInt8] {
+    var out: [UInt8] = []; var i = 0
+    while i < nal.count {
+        if i + 2 < nal.count && nal[i] == 0 && nal[i + 1] == 0 && nal[i + 2] == 3 {
+            out.append(0); out.append(0); i += 3
+        } else { out.append(nal[i]); i += 1 }
+    }
+    return out
+}
+
+private final class TSRemuxJob {
+    let inputs: [URL]; let dest: URL
+    let progress: @MainActor (Double, String) -> Void
+    var video: TSTrack?; var audio: TSTrack?
+    var unsupportedAudio = ""
+    var tempURL: URL; var tempHandle: FileHandle?; var tempOffset: Int64 = 0
+    var totalBytes: Int64 = 1; var processedBytes: Int64 = 0; var lastProgressAt: Int64 = 0
+    // 每文件重置的解析状态
+    var streamTypes: [Int: Int] = [:]; var pmtPID: Int?
+    final class PESBuf {
+        var pts: Int64?; var dts: Int64?; var streamType: Int; var data: [UInt8]
+        init(pts: Int64?, dts: Int64?, streamType: Int, data: [UInt8]) {
+            self.pts = pts; self.dts = dts; self.streamType = streamType; self.data = data
+        }
+    }
+    var pes: [Int: PESBuf] = [:]
+
+    init(inputs: [URL], dest: URL, progress: @escaping @MainActor (Double, String) -> Void) {
+        self.inputs = inputs; self.dest = dest; self.progress = progress
+        self.tempURL = dest.appendingPathExtension("mdat.tmp")
+    }
+
+    func run() async throws -> String {
+        for u in inputs {
+            if let size = (try? FileManager.default.attributesOfItem(atPath: u.path))?[.size] as? NSNumber {
+                totalBytes += size.int64Value
+            }
+        }
+        try? FileManager.default.removeItem(at: tempURL)
+        FileManager.default.createFile(atPath: tempURL.path, contents: nil)
+        tempHandle = try FileHandle(forWritingTo: tempURL)
+        defer {
+            try? tempHandle?.close()
+            try? FileManager.default.removeItem(at: tempURL)
+        }
+        for u in inputs { try await parseFile(u) }
+        try? tempHandle?.close(); tempHandle = nil
+        return try finalize()
+    }
+
+    // MARK: 解析 ts
+    func parseFile(_ url: URL) async throws {
+        streamTypes = [:]; pmtPID = nil; pes = [:]
+        let fh = try FileHandle(forReadingFrom: url)
+        defer { try? fh.close() }
+        var buf: [UInt8] = []
+        var bufStart = 0
+        var stride = 188; var headerSkip = 0; var detected = false
+        while true {
+            let chunk = try fh.read(upToCount: 188 * 4096) ?? Data()
+            if chunk.isEmpty { break }
+            buf.append(contentsOf: chunk)
+            if !detected {
+                // 探测包长：188 普通 / 192 M2TS（4 字节头）/ 204（16 字节 FEC 尾）
+                var best = (188, 0, -1)
+                for (s, skip) in [(188, 0), (192, 4), (204, 0)] {
+                    var count = 0; var i = skip
+                    while i < buf.count { if buf[i] == 0x47 { count += 1 }; i += s }
+                    if count > best.2 { best = (s, skip, count) }
+                }
+                stride = best.0; headerSkip = best.1; detected = true
+                if best.2 < 2 { throw TSRemuxError("不是 ts 文件（找不到同步字节）") }
+            }
+            while buf.count - bufStart >= stride {
+                try processPacket(buf, start: bufStart + headerSkip)
+                bufStart += stride; processedBytes += Int64(stride)
+                if processedBytes - lastProgressAt >= 2 * 1024 * 1024 {
+                    lastProgressAt = processedBytes
+                    let p = min(0.99, Double(processedBytes) / Double(totalBytes))
+                    await progress(p, "ts 转 mp4 中… \(Int(p * 100))%")
+                }
+            }
+            if bufStart > 1024 * 1024 { buf.removeFirst(bufStart); bufStart = 0 }
+        }
+        for pid in Array(pes.keys) { try flush(pid) }
+    }
+
+    func processPacket(_ buf: [UInt8], start: Int) throws {
+        guard start + 188 <= buf.count, buf[start] == 0x47 else { return }
+        let pusi = (buf[start + 1] >> 6) & 1 == 1
+        let pid = (Int(buf[start + 1] & 0x1F) << 8) | Int(buf[start + 2])
+        let afc = (buf[start + 3] >> 4) & 3
+        var pos = start + 4
+        if afc == 2 || afc == 3 { pos += 1 + Int(buf[start + 4]) }
+        if afc == 0 || afc == 2 || pos >= start + 188 || pid == 0x1FFF { return }
+        let payload = Array(buf[pos..<(start + 188)])
+        if pid == 0 { parsePAT(payload, pusi: pusi); return }
+        if pid == pmtPID { parsePMT(payload, pusi: pusi); return }
+        guard let st = streamTypes[pid] else { return }
+        if pusi {
+            try flush(pid)
+            guard payload.count >= 9, payload[0] == 0, payload[1] == 0, payload[2] == 1 else { return }
+            let sid = payload[3]
+            var pts: Int64?; var dts: Int64?; var hdrLen = 6
+            if ![0xBC, 0xBE, 0xBF, 0xF0, 0xF1, 0xFF, 0xF2, 0xF8].contains(sid) {
+                let ptsdts = (payload[7] >> 6) & 3
+                func ts33(_ o: Int) -> Int64 {
+                    (Int64((payload[o] >> 1) & 7) << 30) | (Int64(payload[o + 1]) << 22)
+                        | (Int64((payload[o + 2] >> 1) & 0x7F) << 15) | (Int64(payload[o + 3]) << 7)
+                        | Int64((payload[o + 4] >> 1) & 0x7F)
+                }
+                if (ptsdts == 2 || ptsdts == 3) && payload.count >= 14 { pts = ts33(9) }
+                if ptsdts == 3 && payload.count >= 19 { dts = ts33(14) }
+                hdrLen = 9 + Int(payload[8])
+            }
+            guard hdrLen <= payload.count else { return }
+            pes[pid] = PESBuf(pts: pts, dts: dts, streamType: st, data: Array(payload[hdrLen...]))
+        } else if pes[pid] != nil {
+            pes[pid]?.data.append(contentsOf: payload)
+        }
+    }
+
+    func section(_ payload: [UInt8], pusi: Bool) -> [UInt8]? {
+        guard pusi, !payload.isEmpty else { return nil }
+        let start = 1 + Int(payload[0])
+        guard start + 3 <= payload.count else { return nil }
+        let secLen = (Int(payload[start + 1] & 0x0F) << 8) | Int(payload[start + 2])
+        let end = min(payload.count, start + 3 + secLen)
+        guard end > start + 8 else { return nil }
+        return Array(payload[start..<end])
+    }
+    func parsePAT(_ payload: [UInt8], pusi: Bool) {
+        guard let p = section(payload, pusi: pusi) else { return }
+        var j = 8
+        while j + 4 <= p.count - 4 {
+            let prog = (Int(p[j]) << 8) | Int(p[j + 1])
+            let ppid = (Int(p[j + 2] & 0x1F) << 8) | Int(p[j + 3])
+            if prog != 0 { pmtPID = ppid }
+            j += 4
+        }
+    }
+    func parsePMT(_ payload: [UInt8], pusi: Bool) {
+        guard let p = section(payload, pusi: pusi), p.count >= 12 else { return }
+        let progInfoLen = (Int(p[10] & 0x0F) << 8) | Int(p[11])
+        var j = 12 + progInfoLen
+        while j + 5 <= p.count - 4 {
+            let st = Int(p[j])
+            let epid = (Int(p[j + 1] & 0x1F) << 8) | Int(p[j + 2])
+            let esLen = (Int(p[j + 3] & 0x0F) << 8) | Int(p[j + 4])
+            streamTypes[epid] = st
+            switch st {
+            case 0x1B: if video == nil { video = TSTrack(kind: "video", codec: "h264") }
+            case 0x24: if video == nil { video = TSTrack(kind: "video", codec: "hevc") }
+            case 0x0F: if audio == nil { audio = TSTrack(kind: "audio", codec: "aac") }
+            case 0x03, 0x04, 0x06, 0x11, 0x81, 0x87:
+                if unsupportedAudio.isEmpty {
+                    unsupportedAudio = "音频编码不支持（stream_type \(String(format: "0x%02X", st))），已去掉音频只转视频"
+                }
+            default: break
+            }
+            j += 5 + esLen
+        }
+    }
+
+    func flush(_ pid: Int) throws {
+        guard let p = pes.removeValue(forKey: pid) else { return }
+        switch p.streamType {
+        case 0x1B, 0x24: try flushVideo(p)
+        case 0x0F: try flushAudio(p)
+        default: break
+        }
+    }
+    func flushVideo(_ p: PESBuf) throws {
+        guard let track = video else { return }
+        let payload = p.data
+        var starts: [(Int, Int)] = []
+        var i = 0
+        while i + 3 <= payload.count {
+            if payload[i] == 0 && payload[i + 1] == 0 && payload[i + 2] == 1 {
+                starts.append((i, 3)); i += 3
+            } else if i + 4 <= payload.count && payload[i] == 0 && payload[i + 1] == 0
+                        && payload[i + 2] == 0 && payload[i + 3] == 1 {
+                starts.append((i, 4)); i += 4
+            } else { i += 1 }
+        }
+        var out: [UInt8] = []; var key = false
+        for (idx, s) in starts.enumerated() {
+            let end = idx + 1 < starts.count ? starts[idx + 1].0 : payload.count
+            var nal = Array(payload[(s.0 + s.1)..<end])
+            while nal.count > 1 && nal.last == 0 { nal.removeLast() }
+            guard !nal.isEmpty else { continue }
+            if p.streamType == 0x24 {
+                switch (nal[0] >> 1) & 0x3F {
+                case 32: track.vps = nal; continue
+                case 33: track.sps = nal; continue
+                case 34: track.pps = nal; continue
+                case 35: continue
+                case 19, 20: key = true
+                default: break
+                }
+            } else {
+                switch nal[0] & 0x1F {
+                case 7: track.sps = nal; continue
+                case 8: track.pps = nal; continue
+                case 9: continue
+                case 5: key = true
+                default: break
+                }
+            }
+            out.append(contentsOf: be32(UInt32(nal.count)))
+            out.append(contentsOf: nal)
+        }
+        if !out.isEmpty { try addSample(track, rawDTS: p.dts, rawPTS: p.pts, data: out, key: key) }
+    }
+    func flushAudio(_ p: PESBuf) throws {
+        guard let track = audio else { return }
+        let payload = p.data
+        let rates = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+        var i = 0; var idx: Int64 = 0
+        while i + 7 <= payload.count {
+            guard payload[i] == 0xFF && (payload[i + 1] & 0xF0) == 0xF0 else { break }
+            let profile = Int(payload[i + 2] >> 6) + 1
+            let sri = Int((payload[i + 2] >> 2) & 0x0F)
+            let chn = (Int(payload[i + 2] & 1) << 2) | Int(payload[i + 3] >> 6)
+            let flen = (Int(payload[i + 3] & 3) << 11) | (Int(payload[i + 4]) << 3) | Int(payload[i + 5] >> 5)
+            let hdr = (payload[i + 1] & 1) == 1 ? 7 : 9
+            guard sri < rates.count, flen > hdr, i + flen <= payload.count else { break }
+            track.sampleRate = rates[sri]; track.channels = chn
+            track.asc = [UInt8((profile << 3) | (sri >> 1)), UInt8(((sri & 1) << 7) | (chn << 3))]
+            let frame = Array(payload[(i + hdr)..<(i + flen)])
+            let t = p.pts.map { $0 + idx * 1024 * 90000 / Int64(rates[sri]) }
+            try addSample(track, rawDTS: t, rawPTS: t, data: frame, key: true)
+            i += flen; idx += 1
+        }
+    }
+    func addSample(_ track: TSTrack, rawDTS: Int64?, rawPTS: Int64?, data: [UInt8], key: Bool) throws {
+        var dts: Int64; var pts: Int64
+        if let rawDTS { dts = rawDTS + track.tsOffset } else if let rawPTS { dts = rawPTS + track.tsOffset }
+        else { dts = (track.lastDTS ?? 0) + track.lastDur }
+        if let last = track.lastDTS {
+            if dts < last - (1 << 32) {           // 33 位时间戳回绕
+                track.tsOffset += 1 << 33; dts += 1 << 33
+            } else if dts < last {                 // 分片时间戳重置/不连续，整体平移保持单调
+                let shift = last - dts + max(track.lastDur, 1)
+                track.tsOffset += shift; dts += shift
+            }
+            if dts > last { track.lastDur = min(dts - last, 90000 * 2) }
+        }
+        if let rawPTS {
+            pts = rawPTS + track.tsOffset
+            if pts < dts - (1 << 32) { pts += 1 << 33 }
+            if pts < dts { pts = dts }
+        } else { pts = dts }
+        track.lastDTS = dts
+        guard let fh = tempHandle else { throw TSRemuxError("临时文件写入失败") }
+        try fh.write(contentsOf: Data(data))
+        track.samples.append(TSSample(dts: dts, pts: pts, offset: tempOffset, size: data.count, key: key))
+        tempOffset += Int64(data.count)
+    }
+
+    // MARK: 写 mp4
+    func be16(_ v: UInt16) -> [UInt8] { [UInt8(v >> 8), UInt8(v & 0xFF)] }
+    func be32(_ v: UInt32) -> [UInt8] { [UInt8(v >> 24), UInt8((v >> 16) & 0xFF), UInt8((v >> 8) & 0xFF), UInt8(v & 0xFF)] }
+    func be64(_ v: UInt64) -> [UInt8] { be32(UInt32(v >> 32)) + be32(UInt32(v & 0xFFFF_FFFF)) }
+    func box(_ type: String, _ payload: Data) -> Data {
+        var d = Data(be32(UInt32(8 + payload.count))); d.append(Data(type.utf8)); d.append(payload); return d
+    }
+    func fullBox(_ type: String, _ version: UInt8, _ flags: UInt32, _ payload: Data) -> Data {
+        var p = Data([version, UInt8((flags >> 16) & 0xFF), UInt8((flags >> 8) & 0xFF), UInt8(flags & 0xFF)])
+        p.append(payload); return box(type, p)
+    }
+    func u32(_ v: Int64) -> UInt32 { UInt32(max(0, min(v, Int64(UInt32.max)))) }
+
+    func finalize() throws -> String {
+        guard let video, !video.samples.isEmpty else {
+            throw TSRemuxError("没找到 H.264/H.265 视频轨（不是 ts 或编码不支持）")
+        }
+        guard let sps = video.sps, let pps = video.pps else {
+            throw TSRemuxError("缺 SPS/PPS 参数集，无法转 mp4")
+        }
+        if video.codec == "hevc" && video.vps == nil { throw TSRemuxError("缺 VPS 参数集，无法转 mp4") }
+        var tracks = [video]
+        var note = ""
+        if let audio, !audio.samples.isEmpty, audio.asc != nil, audio.sampleRate > 0 {
+            tracks.append(audio)
+        } else if !unsupportedAudio.isEmpty {
+            note = "（\(unsupportedAudio)）"
+        }
+        // 时间轴归一：以最早 DTS 为 0，保留音视频相对偏移
+        let base = tracks.compactMap { $0.samples.first?.dts }.min() ?? 0
+        var durations: [[Int64]] = []
+        var trackDur: [Int64] = []
+        for tr in tracks {
+            for i in tr.samples.indices { tr.samples[i].dts -= base; tr.samples[i].pts -= base }
+            var durs: [Int64] = []
+            for i in tr.samples.indices {
+                if i + 1 < tr.samples.count {
+                    let d = tr.samples[i + 1].dts - tr.samples[i].dts
+                    durs.append(d > 0 && d <= 90000 * 2 ? d : (durs.last ?? tr.lastDur))
+                } else { durs.append(durs.last ?? tr.lastDur) }
+            }
+            durations.append(durs)
+            trackDur.append((tr.samples.last?.dts ?? 0) + (durs.last ?? 0))
+        }
+        let ftyp = box("ftyp", Data("isom".utf8) + Data(be32(0x200)) + Data("isomiso2avc1mp41".utf8))
+        let moov0 = try makeMoov(tracks: tracks, durations: durations, trackDur: trackDur,
+                                 sps: sps, pps: pps, mdatStart: 0)
+        let mdatStart = Int64(ftyp.count + moov0.count + 16)
+        let moov = try makeMoov(tracks: tracks, durations: durations, trackDur: trackDur,
+                                sps: sps, pps: pps, mdatStart: mdatStart)
+        try? FileManager.default.removeItem(at: dest)
+        FileManager.default.createFile(atPath: dest.path, contents: nil)
+        let out = try FileHandle(forWritingTo: dest)
+        defer { try? out.close() }
+        try out.write(contentsOf: ftyp)
+        try out.write(contentsOf: moov)
+        var mdatHeader = Data(be32(1)); mdatHeader.append(Data("mdat".utf8))
+        mdatHeader.append(Data(be64(UInt64(16 + tempOffset))))
+        try out.write(contentsOf: mdatHeader)
+        let tmp = try FileHandle(forReadingFrom: tempURL)
+        defer { try? tmp.close() }
+        while let chunk = try tmp.read(upToCount: 1024 * 1024), !chunk.isEmpty {
+            try out.write(contentsOf: chunk)
+        }
+        return note
+    }
+
+    func makeMoov(tracks: [TSTrack], durations: [[Int64]], trackDur: [Int64],
+                  sps: [UInt8], pps: [UInt8], mdatStart: Int64) throws -> Data {
+        func rle(_ vals: [Int64]) -> [(Int, Int64)] {
+            var out: [(Int, Int64)] = []
+            for v in vals {
+                if out.last?.1 == v { out[out.count - 1].0 += 1 } else { out.append((1, v)) }
+            }
+            return out
+        }
+        var traks = Data()
+        for (ti, tr) in tracks.enumerated() {
+            let entry: Data
+            if tr.kind == "video" {
+                let w: Int; let h: Int; let cfg: Data; let entryType: String
+                if tr.codec == "hevc" {
+                    guard let info = hevcInfo(sps) else { throw TSRemuxError("H.265 SPS 解析失败") }
+                    w = info.w; h = info.h; entryType = "hvc1"
+                    cfg = box("hvcC", makeHvcC(vps: tr.vps ?? [], sps: sps, pps: pps, info: info))
+                } else {
+                    guard let dims = h264Dims(sps) else { throw TSRemuxError("H.264 SPS 解析失败") }
+                    w = dims.0; h = dims.1; entryType = "avc1"
+                    var avcc = Data([1, sps.count > 1 ? sps[1] : 0x64, sps.count > 2 ? sps[2] : 0,
+                                     sps.count > 3 ? sps[3] : 0x1F, 0xFF, 0xE1])
+                    avcc.append(Data(be16(UInt16(sps.count)))); avcc.append(Data(sps))
+                    avcc.append(Data([1])); avcc.append(Data(be16(UInt16(pps.count)))); avcc.append(Data(pps))
+                    cfg = box("avcC", avcc)
+                }
+                var e = Data(repeating: 0, count: 6); e.append(Data(be16(1)))
+                e.append(Data(repeating: 0, count: 16))
+                e.append(Data(be16(UInt16(min(w, 65535))))); e.append(Data(be16(UInt16(min(h, 65535)))))
+                e.append(Data(be32(0x0048_0000))); e.append(Data(be32(0x0048_0000)))
+                e.append(Data(repeating: 0, count: 4)); e.append(Data(be16(1)))
+                e.append(Data(repeating: 0, count: 32))
+                e.append(Data(be16(0x18))); e.append(Data(be16(0xFFFF)))
+                e.append(cfg)
+                entry = box(entryType, e)
+                tr.width = w; tr.height = h
+            } else {
+                var esdsPayload = Data([0x03, 0x19, 0, 2, 0, 0x04, 0x11, 0x40, 0x15])
+                esdsPayload.append(Data(repeating: 0, count: 12))
+                esdsPayload.append(Data([0x05, 0x02])); esdsPayload.append(Data(tr.asc ?? [0x12, 0x08]))
+                esdsPayload.append(Data([0x06, 0x01, 0x02]))
+                var e = Data(repeating: 0, count: 6); e.append(Data(be16(1)))
+                e.append(Data(repeating: 0, count: 8))
+                e.append(Data(be16(UInt16(max(tr.channels, 1))))); e.append(Data(be16(16)))
+                e.append(Data(be16(0))); e.append(Data(be16(0)))
+                e.append(Data(be32(UInt32(tr.sampleRate) << 16)))
+                e.append(fullBox("esds", 0, 0, esdsPayload))
+                entry = box("mp4a", e)
+            }
+            let stsd = fullBox("stsd", 0, 0, Data(be32(1)) + entry)
+            var sttsPayload = Data(be32(UInt32(rle(durations[ti]).count)))
+            for (c, d) in rle(durations[ti]) { sttsPayload.append(Data(be32(UInt32(c)))); sttsPayload.append(Data(be32(u32(d)))) }
+            let stts = fullBox("stts", 0, 0, sttsPayload)
+            var ctts = Data()
+            let offs = tr.samples.map { max(Int64(0), $0.pts - $0.dts) }
+            if offs.contains(where: { $0 > 0 }) {
+                var p = Data(be32(UInt32(rle(offs).count)))
+                for (c, d) in rle(offs) { p.append(Data(be32(UInt32(c)))); p.append(Data(be32(u32(d)))) }
+                ctts = fullBox("ctts", 0, 0, p)
+            }
+            var stss = Data()
+            let keys = tr.samples.indices.filter { tr.samples[$0].key }.map { $0 + 1 }
+            if tr.kind == "video" && keys.count < tr.samples.count && !keys.isEmpty {
+                var p = Data(be32(UInt32(keys.count)))
+                for k in keys { p.append(Data(be32(UInt32(k)))) }
+                stss = fullBox("stss", 0, 0, p)
+            }
+            let stsc = fullBox("stsc", 0, 0, Data(be32(1) + be32(1) + be32(1) + be32(1)))
+            var stszPayload = Data(be32(0) + be32(UInt32(tr.samples.count)))
+            for s in tr.samples { stszPayload.append(Data(be32(UInt32(s.size)))) }
+            let stsz = fullBox("stsz", 0, 0, stszPayload)
+            var co64Payload = Data(be32(UInt32(tr.samples.count)))
+            for s in tr.samples { co64Payload.append(Data(be64(UInt64(mdatStart + s.offset)))) }
+            let co64 = fullBox("co64", 0, 0, co64Payload)
+            let stbl = box("stbl", stsd + stts + ctts + stss + stsc + stsz + co64)
+            let mediaHeader = tr.kind == "video"
+                ? fullBox("vmhd", 0, 1, Data(be16(0) + be16(0) + be16(0) + be16(0)))
+                : fullBox("smhd", 0, 0, Data(be16(0) + be16(0)))
+            let dinf = box("dinf", fullBox("dref", 0, 0, Data(be32(1)) + fullBox("url ", 0, 1, Data())))
+            let minf = box("minf", mediaHeader + dinf + stbl)
+            var mdhdPayload = Data(be32(0) + be32(0) + be32(90000) + be32(u32(trackDur[ti])))
+            mdhdPayload.append(Data(be16(0x55C4))); mdhdPayload.append(Data(be16(0)))
+            let mdhd = fullBox("mdhd", 0, 0, mdhdPayload)
+            var hdlrPayload = Data(be32(0)); hdlrPayload.append(Data((tr.kind == "video" ? "vide" : "soun").utf8))
+            hdlrPayload.append(Data(repeating: 0, count: 12))
+            hdlrPayload.append(Data((tr.kind == "video" ? "VideoHandler" : "SoundHandler").utf8)); hdlrPayload.append(Data([0]))
+            let hdlr = fullBox("hdlr", 0, 0, hdlrPayload)
+            let mdia = box("mdia", mdhd + hdlr + minf)
+            var tkhdPayload = Data(be32(0) + be32(0) + be32(UInt32(ti + 1)) + be32(0)
+                                   + be32(u32(trackDur[ti] * 1000 / 90000)))
+            tkhdPayload.append(Data(repeating: 0, count: 8))
+            tkhdPayload.append(Data(be16(0))); tkhdPayload.append(Data(be16(0)))
+            tkhdPayload.append(Data(be16(tr.kind == "audio" ? 0x0100 : 0))); tkhdPayload.append(Data(be16(0)))
+            for v in [0x0001_0000, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000] as [UInt32] {
+                tkhdPayload.append(Data(be32(v)))
+            }
+            tkhdPayload.append(Data(be32(UInt32(tr.width) << 16)))
+            tkhdPayload.append(Data(be32(UInt32(tr.height) << 16)))
+            let tkhd = fullBox("tkhd", 0, 7, tkhdPayload)
+            traks.append(box("trak", tkhd + mdia))
+        }
+        let movieDur = (trackDur.max() ?? 0) * 1000 / 90000
+        var mvhdPayload = Data(be32(0) + be32(0) + be32(1000) + be32(u32(movieDur)))
+        mvhdPayload.append(Data(be32(0x0001_0000))); mvhdPayload.append(Data(be16(0x0100)))
+        mvhdPayload.append(Data(repeating: 0, count: 10))
+        for v in [0x0001_0000, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000] as [UInt32] {
+            mvhdPayload.append(Data(be32(v)))
+        }
+        mvhdPayload.append(Data(repeating: 0, count: 24))
+        mvhdPayload.append(Data(be32(UInt32(tracks.count + 1))))
+        return box("moov", fullBox("mvhd", 0, 0, mvhdPayload) + traks)
+    }
+
+    // MARK: SPS 解析
+    func h264Dims(_ sps: [UInt8]) -> (Int, Int)? {
+        var r = BitReader(bytes: rbsp(sps))
+        _ = r.bits(8); let profile = r.bits(8); _ = r.bits(16); _ = r.ue()
+        var chroma = 1
+        if [100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135].contains(profile) {
+            chroma = r.ue()
+            if chroma == 3 { _ = r.bit() }
+            _ = r.ue(); _ = r.ue(); _ = r.bit()
+            if r.bit() == 1 {
+                for k in 0..<12 where r.bit() == 1 {
+                    let size = k < 6 ? 16 : 64
+                    var last = 8; var next = 8
+                    for _ in 0..<size {
+                        if next != 0 { next = (last + r.se() + 256) % 256 }
+                        last = next != 0 ? next : last
+                    }
+                }
+            }
+        }
+        _ = r.ue(); let poc = r.ue()
+        if poc == 0 { _ = r.ue() }
+        else if poc == 1 {
+            _ = r.bit(); _ = r.se(); _ = r.se()
+            let n = r.ue(); for _ in 0..<n { _ = r.se() }
+        }
+        _ = r.ue(); _ = r.bit()
+        let w = r.ue() + 1; let h = r.ue() + 1
+        let frameMbsOnly = r.bit()
+        if frameMbsOnly == 0 { _ = r.bit() }
+        _ = r.bit()
+        var crop = (0, 0, 0, 0)
+        if r.bit() == 1 { crop = (r.ue(), r.ue(), r.ue(), r.ue()) }
+        let cw: Int; let ch: Int
+        switch chroma {
+        case 0: cw = 1; ch = 2 - frameMbsOnly
+        case 2: cw = 2; ch = 2 - frameMbsOnly
+        case 3: cw = 1; ch = 1
+        default: cw = 2; ch = 2 * (2 - frameMbsOnly)
+        }
+        let width = w * 16 - (crop.0 + crop.1) * cw
+        let height = (2 - frameMbsOnly) * h * 16 - (crop.2 + crop.3) * ch
+        guard width > 0, height > 0 else { return nil }
+        return (width, height)
+    }
+    struct HEVCInfo {
+        var w: Int; var h: Int; var profileSpace: Int; var tier: Int; var profileIDC: Int
+        var compat: UInt32; var constraint: UInt64; var level: Int
+        var chroma: Int; var bitLuma: Int; var bitChroma: Int; var maxSub: Int
+    }
+    func hevcInfo(_ sps: [UInt8]) -> HEVCInfo? {
+        var r = BitReader(bytes: rbsp(sps))
+        _ = r.bits(16); _ = r.bits(4)
+        let maxSub = r.bits(3); _ = r.bit()
+        let profileSpace = r.bits(2); let tier = r.bit(); let profileIDC = r.bits(5)
+        let compat = UInt32(r.bits(32)); let constraint = r.bits64(48); let level = r.bits(8)
+        var subProfile: [Int] = []; var subLevel: [Int] = []
+        for _ in 0..<maxSub { subProfile.append(r.bit()); subLevel.append(r.bit()) }
+        if maxSub > 0 { for _ in maxSub..<8 { _ = r.bits(2) } }
+        for i in 0..<maxSub {
+            if subProfile[i] == 1 { _ = r.bits(2); _ = r.bit(); _ = r.bits(5); _ = r.bits(32); _ = r.bits64(48) }
+            if subLevel[i] == 1 { _ = r.bits(8) }
+        }
+        _ = r.ue(); let chroma = r.ue(); let w = r.ue(); let h = r.ue()
+        var crop = (0, 0, 0, 0)
+        if r.bit() == 1 { crop = (r.ue(), r.ue(), r.ue(), r.ue()) }
+        let bitLuma = r.ue(); let bitChroma = r.ue()
+        let subW = chroma == 1 || chroma == 2 ? 2 : 1
+        let subH = chroma == 1 ? 2 : 1
+        let width = w - (crop.0 + crop.1) * subW
+        let height = h - (crop.2 + crop.3) * subH
+        guard width > 0, height > 0 else { return nil }
+        return HEVCInfo(w: width, h: height, profileSpace: profileSpace, tier: tier,
+                        profileIDC: profileIDC, compat: compat, constraint: constraint, level: level,
+                        chroma: chroma, bitLuma: bitLuma, bitChroma: bitChroma, maxSub: maxSub)
+    }
+    func makeHvcC(vps: [UInt8], sps: [UInt8], pps: [UInt8], info: HEVCInfo) -> Data {
+        var out = Data([1, UInt8((info.profileSpace << 6) | (info.tier << 5) | info.profileIDC)])
+        out.append(Data(be32(info.compat)))
+        out.append(Data(be64(info.constraint).suffix(6)))
+        out.append(Data([UInt8(info.level)]))
+        out.append(Data(be16(0xF000)))
+        out.append(Data([0xFC, UInt8(0xFC | info.chroma),
+                         UInt8(0xF8 | info.bitLuma), UInt8(0xF8 | info.bitChroma)]))
+        out.append(Data(be16(0)))
+        out.append(Data([UInt8(((info.maxSub + 1) << 3) | (1 << 2) | 3)]))
+        let arrays: [(UInt8, [UInt8])] = [(32, vps), (33, sps), (34, pps)]
+        out.append(Data([UInt8(arrays.count)]))
+        for (t, nal) in arrays {
+            out.append(Data([0x80 | t]))
+            out.append(Data(be16(1)))
+            out.append(Data(be16(UInt16(nal.count))))
+            out.append(Data(nal))
+        }
+        return out
     }
 }
