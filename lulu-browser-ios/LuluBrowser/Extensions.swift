@@ -49,7 +49,20 @@ struct BrowserExtension: Codable, Identifiable {
 
 enum ExtensionInstaller {
     // 解析 zip/crx（stored + deflate），返回文件名->数据
-    static func unzip(_ data: Data) -> [String: Data] {
+    // 路径规范化：manifest 里规则/脚本路径常带前导 "/"（uBOL Chrome 版 /rulesets/...），
+    // 包内实际键无斜杠，不规范化查找落空、规则变 0 条。
+    static func normalizePath(_ p: String) -> String {
+        var t = p
+        while t.hasPrefix("/") { t = String(t.dropFirst()) }
+        if t.hasPrefix("./") { t = String(t.dropFirst(2)) }
+        return t
+    }
+    static func lookup(_ files: [String: Data], prefix: String, _ path: String) -> Data? {
+        let p = normalizePath(path)
+        if let d = files[prefix + p] ?? files[p] { return d }
+        return files.first { normalizePath($0.key).hasSuffix("/" + p) }?.value
+    }
+    static func unzip(_ data: Data, wanted: ((String) -> Bool)? = nil) -> [String: Data] {
         var d = data
         // CRX3 头：Cr24 + version + headerLen
         if d.count > 12, d[0] == 0x43, d[1] == 0x72, d[2] == 0x32, d[3] == 0x34 {
@@ -59,7 +72,7 @@ enum ExtensionInstaller {
         }
         var out: [String: Data] = [:]
         // 先走中央目录（很多 zip 本地头 compSize=0 用 data descriptor，旧解析直接失败）
-        if let cd = unzipCentral(d), !cd.isEmpty { return cd }
+        if let cd = unzipCentral(d, wanted: wanted), !cd.isEmpty { return cd }
         var i = 0
         func u16(_ o: Int) -> Int { Int(d[o]) | Int(d[o+1]) << 8 }
         func u32(_ o: Int) -> Int { Int(d[o]) | Int(d[o+1]) << 8 | Int(d[o+2]) << 16 | Int(d[o+3]) << 24 }
@@ -74,14 +87,16 @@ enum ExtensionInstaller {
                   let name = String(data: d.subdata(in: nameStart..<nameStart+nameLen), encoding: .utf8) else { break }
             let dataStart = nameStart + nameLen + extraLen
             guard dataStart + compSize <= d.count else { break }
-            let comp = d.subdata(in: dataStart..<dataStart+compSize)
-            if method == 0 { out[name] = comp }
-            else if method == 8, let dec = inflate(comp) { out[name] = dec }
+            if wanted == nil || wanted!(name) {
+                let comp = d.subdata(in: dataStart..<dataStart+compSize)
+                if method == 0 { out[name] = comp }
+                else if method == 8, let dec = inflate(comp) { out[name] = dec }
+            }
             i = dataStart + compSize
         }
         return out
     }
-    static func unzipCentral(_ d: Data) -> [String: Data]? {
+    static func unzipCentral(_ d: Data, wanted: ((String) -> Bool)? = nil) -> [String: Data]? {
         func u16(_ o: Int) -> Int { Int(d[o]) | Int(d[o+1]) << 8 }
         func u32(_ o: Int) -> Int { Int(d[o]) | Int(d[o+1]) << 8 | Int(d[o+2]) << 16 | Int(d[o+3]) << 24 }
         var eocd = -1
@@ -100,7 +115,9 @@ enum ExtensionInstaller {
             let localOff = u32(i + 42)
             guard i + 46 + nameLen <= d.count,
                   let name = String(data: d.subdata(in: i+46..<i+46+nameLen), encoding: .utf8) else { break }
-            if localOff + 30 <= d.count, d[localOff] == 0x50, d[localOff+1] == 0x4B {
+            let uncompSize = u32(i + 24)
+            if (wanted == nil || wanted!(name)), uncompSize <= 48 * 1024 * 1024,
+               localOff + 30 <= d.count, d[localOff] == 0x50, d[localOff+1] == 0x4B {
                 let ln = u16(localOff + 26); let le = u16(localOff + 28)
                 let start = localOff + 30 + ln + le
                 if start + compSize <= d.count {
@@ -132,6 +149,48 @@ enum ExtensionInstaller {
         }
         return nil
     }
+    // 两遍解压：大包（AdGuard 33MB/ABP 84MB，解压后 149/356MB）全量解压会爆内存闪退。
+    // 先只取 manifest+语言包，算出真正需要的文件（脚本/popup/DNR 规则），再只解压这些。
+    static func parsePackage(_ data: Data, extID: String = "") -> BrowserExtension? {
+        let head = unzip(data, wanted: { $0.hasSuffix("manifest.json") || $0.contains("_locales/") })
+        guard let mk = head.keys.first(where: { $0.hasSuffix("manifest.json") }),
+              let md = head[mk],
+              let m = try? JSONSerialization.jsonObject(with: md) as? [String: Any] else { return nil }
+        let prefix = String(mk.dropLast("manifest.json".count))
+        var need = Set<String>()
+        var popDir = ""
+        if let scripts = m["content_scripts"] as? [[String: Any]] {
+            for sc in scripts {
+                for f in ((sc["js"] as? [String]) ?? []) + ((sc["css"] as? [String]) ?? []) {
+                    need.insert(normalizePath(f))
+                }
+            }
+        }
+        let action = (m["action"] as? [String: Any]) ?? (m["browser_action"] as? [String: Any])
+        if let pop = action?["default_popup"] as? String {
+            need.insert(normalizePath(pop))
+            popDir = (normalizePath(pop) as NSString).deletingLastPathComponent
+        }
+        if let dnr = m["declarative_net_request"] as? [String: Any],
+           let rs = dnr["rule_resources"] as? [[String: Any]] {
+            for r in rs {
+                if let en = r["enabled"] as? Bool, !en { continue }
+                if let path = r["path"] as? String { need.insert(normalizePath(path)) }
+            }
+        }
+        var files = unzip(data, wanted: { name in
+            let n = normalizePath(name)
+            if n.hasSuffix("manifest.json") || n.contains("_locales/") { return true }
+            if need.contains(n) || need.contains(where: { n.hasSuffix("/" + $0) }) { return true }
+            // popup 引用的 js/css/html（同目录小文件）
+            if !popDir.isEmpty, n.hasPrefix(popDir + "/"),
+               ["js", "css", "html", "htm"].contains((n as NSString).pathExtension.lowercased()) { return true }
+            _ = prefix
+            return false
+        })
+        for (k, v) in head where files[k] == nil { files[k] = v }
+        return parse(files, extID: extID)
+    }
     static func parse(_ files: [String: Data], extID: String = "") -> BrowserExtension? {
         let manifestKey = files.keys.first { $0.hasSuffix("manifest.json") }
         guard let mk = manifestKey, let md = files[mk],
@@ -142,7 +201,7 @@ enum ExtensionInstaller {
             if v.hasPrefix("__MSG_"), v.hasSuffix("__") {
                 let key = String(v.dropFirst(6).dropLast(2))
                 for loc in ["zh_CN", "zh_TW", "en", "en_US"] {
-                    if let d = files[prefix + "_locales/\(loc)/messages.json"] ?? files["_locales/\(loc)/messages.json"],
+                    if let d = lookup(files, prefix: prefix, "_locales/\(loc)/messages.json"),
                        let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
                        let e = o[key] as? [String: Any], let t = e["message"] as? String { return t }
                 }
@@ -161,12 +220,12 @@ enum ExtensionInstaller {
                 ext.excludeMatches += (s["exclude_matches"] as? [String]) ?? []
                 if let r = s["run_at"] as? String { ext.runAt = r }
                 for f in (s["js"] as? [String]) ?? [] {
-                    if let d = files[prefix + f] ?? files[f], let code = String(data: d, encoding: .utf8) {
+                    if let d = lookup(files, prefix: prefix, f), let code = String(data: d, encoding: .utf8) {
                         jsParts.append(code)
                     }
                 }
                 for f in (s["css"] as? [String]) ?? [] {
-                    if let d = files[prefix + f] ?? files[f], let css = String(data: d, encoding: .utf8) {
+                    if let d = lookup(files, prefix: prefix, f), let css = String(data: d, encoding: .utf8) {
                         let esc = css.replacingOccurrences(of: "`", with: "\\`")
                         jsParts.append("var st=document.createElement('style');st.textContent=`\(esc)`;document.head.appendChild(st);")
                     }
@@ -177,14 +236,14 @@ enum ExtensionInstaller {
         ext.contentJS = jsParts.joined(separator: "\n;\n")
         let action = (m["action"] as? [String: Any]) ?? (m["browser_action"] as? [String: Any])
         if let pop = action?["default_popup"] as? String,
-           let d = files[prefix + pop] ?? files[pop],
+           let d = lookup(files, prefix: prefix, pop),
            var html = String(data: d, encoding: .utf8) {
             // 内联 popup 引用的外部 js/css（旧版只存 HTML，popup 打开是死的）
             let popDir = (pop as NSString).deletingLastPathComponent
             func resolve(_ ref: String) -> String? {
                 let clean = ref.hasPrefix("/") ? String(ref.dropFirst()) : ref
-                for cand in [prefix + clean, clean, prefix + popDir + "/" + clean, popDir + "/" + clean] {
-                    if let fd = files[cand], let t = String(data: fd, encoding: .utf8) { return t }
+                for cand in [clean, popDir + "/" + clean] {
+                    if let fd = lookup(files, prefix: prefix, cand), let t = String(data: fd, encoding: .utf8) { return t }
                 }
                 return nil
             }
@@ -332,15 +391,22 @@ enum DNRTranslator {
         for r in resources {
             if let en = r["enabled"] as? Bool, !en { continue }
             guard let path = r["path"] as? String,
-                  let d = files[prefix + path] ?? files[path],
+                  let d = ExtensionInstaller.lookup(files, prefix: prefix, path),
                   let arr = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] else { continue }
             raw += arr
         }
         // DNR 优先级高者胜；WK 按顺序执行、ignore-previous-rules 取消前面的，
         // 所以按 priority 升序排，让高优先级 allow 排在 block 后面生效。
-        raw.sort { (($0["priority"] as? Int) ?? 1) < (($1["priority"] as? Int) ?? 1) }
         var out: [[String: Any]] = []
         var skipped = 0
+        // 超上限时先保 allow（白名单丢了会误杀）再填 block，最后按优先级排序输出
+        if raw.count > 40000 {
+            let allows = raw.filter { ["allow", "allowAllRequests"].contains(($0["action"] as? [String: Any])?["type"] as? String ?? "") }
+            let blocks = raw.filter { !(($0["action"] as? [String: Any])?["type"] as? String ?? "").hasPrefix("allow") }
+            skipped += raw.count - 40000
+            raw = Array((allows + blocks).prefix(40000))
+        }
+        raw.sort { (($0["priority"] as? Int) ?? 1) < (($1["priority"] as? Int) ?? 1) }
         for rule in raw {
             if out.count >= 40000 { skipped += 1; continue }
             guard let action = rule["action"] as? [String: Any],
@@ -352,7 +418,9 @@ enum DNRTranslator {
             case "allow", "allowAllRequests": wkAction = "ignore-previous-rules"
             default: skipped += 1; continue // redirect / modifyHeaders / upgradeScheme
             }
-            guard let filter = urlFilter(cond) else { skipped += 1; continue }
+            let filters = urlFilters(cond)
+            guard !filters.isEmpty else { skipped += 1; continue }
+            for filter in filters {
             var trigger: [String: Any] = ["url-filter": filter, "url-filter-is-case-sensitive": false]
             if let types = cond["resourceTypes"] as? [String] {
                 let mapped = Array(Set(types.compactMap(mapResourceType)))
@@ -368,6 +436,7 @@ enum DNRTranslator {
                 trigger["unless-domain"] = exc.map { "*" + $0 }
             }
             out.append(["trigger": trigger, "action": ["type": wkAction]])
+            }
         }
         guard !out.isEmpty,
               let d = try? JSONSerialization.data(withJSONObject: out),
@@ -390,6 +459,18 @@ enum DNRTranslator {
         }
     }
     // DNR urlFilter 语法 -> 正则：||域名^ / |开头 / 结尾| / * 通配 / ^ 分隔符
+    // requestDomains 可能上千个域名拼一条巨型正则，WK 编译会整条丢弃；按 100 个分片
+    static func urlFilters(_ cond: [String: Any]) -> [String] {
+        if let domains = cond["requestDomains"] as? [String], !domains.isEmpty,
+           cond["regexFilter"] == nil, cond["urlFilter"] == nil {
+            return stride(from: 0, to: domains.count, by: 100).map { i in
+                let alts = domains[i..<min(i + 100, domains.count)].map { escapeRegex($0) }.joined(separator: "|")
+                return "^https?://([^/]*\\.)?(" + alts + ")([:/?#]|$)"
+            }
+        }
+        if let f = urlFilter(cond) { return [f] }
+        return []
+    }
     static func urlFilter(_ cond: [String: Any]) -> String? {
         if let re = cond["regexFilter"] as? String, !re.isEmpty {
             // WKContentRuleList 只支持简单正则，含反向引用/环视的丢弃
@@ -587,7 +668,7 @@ struct ExtensionsSheet: View {
         message = "解析中…"
         Task { @MainActor in
             let ext = await Task.detached(priority: .userInitiated) {
-                ExtensionInstaller.parse(ExtensionInstaller.unzip(data), extID: extID)
+                ExtensionInstaller.parsePackage(data, extID: extID)
             }.value
             guard let ext else { message = "解析失败：包里没有 manifest.json"; return }
             store.data.extensions.removeAll { $0.name == ext.name }
@@ -634,7 +715,7 @@ final class ExtDownloader: NSObject, URLSessionDownloadDelegate {
     func download(_ req: URLRequest) async throws -> (Data, Int) {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 30
-        cfg.timeoutIntervalForResource = 120
+        cfg.timeoutIntervalForResource = 600
         let session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         return try await withCheckedThrowingContinuation { c in
@@ -663,10 +744,23 @@ extension Store {
         guard !extInstalling else { return }
         extInstalling = true
         defer { extInstalling = false }
-        let endpoints = [
-            "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=131.0&acceptformat=crx2,crx3&x=id%3D\(id)%26installsource%3Dondemand%26uc",
-            "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=120.0&acceptformat=crx3&x=id%3D\(id)%26installsource%3Dondemand%26uc"
+        // 端点顺序：已知去广告扩展先走 Edge 商店端点（实测可下载真 crx3，微软域名国内可达），
+        // 再走 Chrome 官方端点，最后同 ID 试 Edge。Chrome ID 与 Edge ID 不同，需映射。
+        let edgeMap = [
+            "cfhdojbkjhnklbpkdaibdccddilifddb": "gmgoamodcdcjnbaobigkjelfplakmdhh", // Adblock Plus
+            "bgnkhhnnamicmpeenaelnjfhikgbkllg": "pdffkfellgipmhklpdmokmckkkfcopbh", // AdGuard
+            "ddkjiahejlhfcafbddmgiahcphecmpfh": "cimighlppcgcoapaliogpjjdehbnofhn", // uBlock Origin Lite
         ]
+        func edgeURL(_ eid: String) -> String {
+            "https://edge.microsoft.com/extensionwebstorebase/v1/crx?response=redirect&prod=chromiumcrx&prodchannel=&prodversion=131.0&acceptformat=crx3&x=id%3D\(eid)%26installsource%3Dondemand%26uc"
+        }
+        var endpoints: [String] = []
+        if let eid = edgeMap[id] { endpoints.append(edgeURL(eid)) }
+        if edgeMap.values.contains(id) { endpoints.append(edgeURL(id)) }
+        endpoints.append("https://clients2.google.com/service/update2/crx?response=redirect&prodversion=131.0&acceptformat=crx2,crx3&x=id%3D\(id)%26installsource%3Dondemand%26uc")
+        endpoints.append("https://clients2.google.com/service/update2/crx?response=redirect&prodversion=120.0&acceptformat=crx3&x=id%3D\(id)%26installsource%3Dondemand%26uc")
+        endpoints.append(edgeURL(id))
+        endpoints = endpoints.reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
         var crxData: Data?
         var lastErr = ""
         for (attempt, urlStr) in endpoints.enumerated() {
@@ -674,14 +768,16 @@ extension Store {
             var req = URLRequest(url: url)
             req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
                          forHTTPHeaderField: "User-Agent")
-            extInstallMessage = attempt == 0 ? "下载扩展中…" : "重试下载中…"
+            extInstallMessage = attempt == 0 ? "下载扩展中…" : "换端点重试下载中…"
             let dl = ExtDownloader()
             dl.onProgress = { [weak self] p in
                 Task { @MainActor in self?.extInstallMessage = "下载扩展中 \(Int(p * 100))%" }
             }
             do {
                 let (d, status) = try await dl.download(req)
-                if status == 200, d.count > 1000, d.first != UInt8(ascii: "<") { crxData = d; break }
+                let isCrx = d.count > 4 && d[0] == 0x43 && d[1] == 0x72 && d[2] == 0x32 && d[3] == 0x34
+                let isZip = d.count > 4 && d[0] == 0x50 && d[1] == 0x4B
+                if status == 200, d.count > 1000, isCrx || isZip { crxData = d; break }
                 lastErr = status == 204 || d.count <= 1000 ? "商店没返回安装包（可能地区/网络限制）" : "商店返回异常（HTTP \(status)）"
             } catch let e as URLError where e.code == .timedOut {
                 lastErr = "下载超时"
@@ -692,20 +788,15 @@ extension Store {
         guard let crxData else {
             extInstallMessage = "\(lastErr)，点按钮重试"; return
         }
-        extInstallMessage = "解析扩展包…"
-        let files = await Task.detached(priority: .userInitiated) { ExtensionInstaller.unzip(crxData) }.value
-        guard files.keys.contains(where: { $0.hasSuffix("manifest.json") }) else {
-            extInstallMessage = "解析失败：包里没有 manifest.json，点按钮重试"; return
-        }
-        extInstallMessage = "翻译拦截规则…"
+        extInstallMessage = "解析扩展包并翻译拦截规则…"
         let ext = await Task.detached(priority: .userInitiated) {
-            ExtensionInstaller.parse(files, extID: id)
+            ExtensionInstaller.parsePackage(crxData, extID: id)
         }.value
-        guard let ext else { extInstallMessage = "解析失败，点按钮重试"; return }
+        guard let ext else { extInstallMessage = "解析失败：包里没有 manifest.json，点按钮重试"; return }
         self.data.extensions.removeAll { $0.name == ext.name || (!$0.extID.isEmpty && $0.extID == id) }
         self.data.extensions.append(ext)
         saveNow()
         refreshInjections()
-        extInstallMessage = "已安装：\(ext.name)"
+        extInstallMessage = ext.blockRuleCount > 0 ? "已安装：\(ext.name)，拦截规则 \(ext.blockRuleCount) 条" : "已安装：\(ext.name)"
     }
 }

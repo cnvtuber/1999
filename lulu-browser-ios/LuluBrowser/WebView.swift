@@ -27,6 +27,7 @@ final class TabCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
     let tabID: UUID
     private var obs: [NSKeyValueObservation] = []
     private var lastFaviconHost = ""
+    private var lastSyncedURL = ""
     init(store: Store, tabID: UUID) { self.store = store; self.tabID = tabID }
     var isActive: Bool { store.activeTab?.id == tabID }
     @objc func pullRefresh(_ r: UIRefreshControl) {
@@ -45,6 +46,12 @@ final class TabCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         obs.append(wv.observe(\.isLoading) { [weak self] w, _ in
             Task { @MainActor in if let self, self.isActive { self.store.isLoading = w.isLoading } }
         })
+        // 商店等 SPA 站内跳转只改 history 不触发导航回调，必须监听 url 变化同步标签地址，
+        // 否则 activeURL 停在首页，商店详情页安装按钮条件不成立、按钮消失。
+        obs.append(wv.observe(\.url) { [weak self] w, _ in
+            guard let self, let u = w.url, u.absoluteString != self.lastSyncedURL else { return }
+            self.sync(w, record: false)
+        })
         obs.append(wv.observe(\.title) { [weak self] w, _ in
             let t = w.title ?? ""
             Task { @MainActor in
@@ -59,6 +66,7 @@ final class TabCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
     func sync(_ wv: WKWebView, record: Bool) {
         Task { @MainActor in
             if let u = wv.url, u.scheme == "http" || u.scheme == "https" {
+                lastSyncedURL = u.absoluteString
                 if let i = store.data.tabs.firstIndex(where: { $0.id == tabID }) {
                     store.data.tabs[i].url = u.absoluteString
                     store.data.tabs[i].title = wv.title ?? ""

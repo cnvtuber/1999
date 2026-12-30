@@ -17,6 +17,16 @@ enum Theme {
 
 struct OrangeLogo: View {
     var size: CGFloat = 34
+    // 商店详情页扩展 ID：优先读 WebView 实时 URL（SPA 跳转后标签记录可能滞后），
+    // Chrome 商店与 Edge 商店详情页都认，按钮必现于底部工具栏上方。
+    var storeExtID: String? {
+        guard let u = store.webView?.url ?? store.activeURL, let host = u.host else { return nil }
+        let isStore = host == "chromewebstore.google.com"
+            || host == "microsoftedge.microsoft.com"
+            || (host == "chrome.google.com" && u.path.contains("/webstore/"))
+        guard isStore, u.path.contains("/detail/") else { return nil }
+        return ExtensionInstaller.extractExtID(u.absoluteString)
+    }
     var body: some View {
         ZStack {
             Circle().fill(LinearGradient(colors: [Color(red:1,green:0.62,blue:0.15), Color(red:0.94,green:0.42,blue:0.05)],
@@ -87,8 +97,7 @@ struct BrowserView: View {
                     if !sug.isEmpty { suggestionsList(sug) }
                 }
                 if showFind { findBar }
-                if let u = store.activeURL, u.host == "chromewebstore.google.com",
-                   let id = ExtensionInstaller.extractExtID(u.absoluteString) {
+                if let id = storeExtID {
                     VStack {
                         Spacer()
                         Button {
@@ -103,8 +112,9 @@ struct BrowserView: View {
                         }
                         .disabled(store.extInstalling)
                         .opacity(store.extInstalling ? 0.75 : 1)
-                        .padding(.bottom, 14)
+                        .padding(.bottom, 16)
                     }
+                    .zIndex(20)
                 }
             }
             toolbar
@@ -123,6 +133,7 @@ struct BrowserView: View {
             case .extensions: ExtensionsSheet().environmentObject(store)
             }
         }
+        .onChange(of: storeExtID) { _ in if !store.extInstalling { store.extInstallMessage = "" } }
         .onChange(of: store.findRequested) { v in if v { showFind = true; store.findRequested = false } }
         .sheet(item: Binding(get: { store.playingURL.map { PlayerItem(url: $0) } },
                              set: { store.playingURL = $0?.url })) { item in
