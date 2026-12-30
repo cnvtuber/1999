@@ -491,33 +491,59 @@ address = displayAddress
               let texts = try? JSONDecoder().decode([String].self, from: Data(raw.utf8)), !texts.isEmpty else {
             translateStatus = "本页没有可翻译文本"; return
         }
-        var results: [String] = []
+        // 已是目标语言的段落不送翻（中文页翻中文模型只能原样返回，看起来像没生效）
+        let todo = texts.indices.filter { needsTranslation(texts[$0]) }
+        guard !todo.isEmpty else {
+            let langName = ["zh-CN": "简体中文", "zh-TW": "繁體中文", "en": "English", "ja": "日本語", "ko": "한국어"][translateLang] ?? translateLang
+            translateStatus = "本页已经是\(langName)，不用翻译；想翻成其他语言去「设置 → 翻译」改目标语言"
+            return
+        }
+        var results = texts
         var failed = 0
+        var done = 0
         var i = 0
         let batchLimit = translateEngine == "ai" ? 1200 : 900
-        while i < texts.count {
-            var batch: [String] = []; var len = 0
-            while i < texts.count && (batch.isEmpty || len + texts[i].count < batchLimit) { batch.append(texts[i]); len += texts[i].count + 4; i += 1 }
-            translateStatus = "翻译中（\(engineName)）\(results.count)/\(texts.count)…"
-            let joined = batch.joined(separator: "\n@@@\n")
-            if let out = await translateText(joined) {
-                var parts = out.components(separatedBy: "@@@").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                if parts.count != batch.count && batch.count > 1 {
-                    // 分段对不齐：逐条重翻这一批，保证回填不错位
-                    parts = []
-                    for t in batch { parts.append(await translateText(t) ?? t) }
-                }
-                while parts.count < batch.count { parts.append(batch[parts.count]) }
-                results += Array(parts.prefix(batch.count))
-            } else {
-                failed += batch.count
-                results += batch
-                if failed >= batch.count && results.count == batch.count { break } // 第一批就全失败：直接报错，不装成功
+        while i < todo.count {
+            var batchIdx: [Int] = []; var len = 0
+            while i < todo.count && (batchIdx.isEmpty || len + texts[todo[i]].count < batchLimit) {
+                batchIdx.append(todo[i]); len += texts[todo[i]].count + 4; i += 1
             }
+            let batch = batchIdx.map { texts[$0] }
+            translateStatus = "翻译中（\(engineName)）\(done)/\(todo.count)…"
+            var parts: [String]? = nil
+            if translateEngine == "ai" {
+                parts = await aiTranslateBatch(batch) // JSON 数组协议，长度/顺序对齐，不靠 @@@ 分隔符
+            } else if let out = await translateText(batch.joined(separator: "\n@@@\n")) {
+                let split = out.components(separatedBy: "@@@").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                if split.count == batch.count { parts = split }
+            }
+            if parts == nil && batch.count > 1 {
+                // 整批解析对不齐：逐条重翻，保证不错位
+                var singles: [String] = []
+                for t in batch { singles.append(await translateText(t) ?? t) }
+                parts = singles
+            }
+            guard let parts else {
+                failed += batch.count; done += batch.count
+                if done == batch.count { break } // 第一批就全失败：直接报错，不装成功
+                continue
+            }
+            for (j, idx) in batchIdx.enumerated() {
+                var out = parts[j].trimmingCharacters(in: .whitespacesAndNewlines)
+                if out == texts[idx] {
+                    // 模型原样返回外文：单条强提示重试一次
+                    if let retry = await translateText(texts[idx]),
+                       retry.trimmingCharacters(in: .whitespacesAndNewlines) != texts[idx] {
+                        out = retry.trimmingCharacters(in: .whitespacesAndNewlines)
+                    } else { failed += 1 }
+                }
+                if !out.isEmpty { results[idx] = out }
+            }
+            done += batch.count
         }
-        if failed == texts.count || (failed > 0 && results == texts) {
+        if failed >= todo.count {
             isTranslated = false
-            if translateStatus.hasPrefix("翻译中") { translateStatus = "翻译失败（\(engineName)），换个引擎试试" }
+            if translateStatus.hasPrefix("翻译中") { translateStatus = "翻译失败（\(engineName)）：模型返回原文或接口没回应，换个模型/引擎试试" }
             return
         }
         if let data = try? JSONEncoder().encode(results), let json = String(data: data, encoding: .utf8) {
@@ -530,6 +556,26 @@ address = displayAddress
                 isTranslated = false
                 translateStatus = "翻译没生效：译文和原文一样或页面已变化，换个引擎试试"
             }
+        }
+    }
+    // 判断一段文本是否需要翻译：已是目标语言的跳过
+    func needsTranslation(_ t: String) -> Bool {
+        var latin = 0, cjk = 0, kana = 0, hangul = 0
+        for scalar in t.unicodeScalars {
+            switch scalar.value {
+            case 0x41...0x5A, 0x61...0x7A, 0xC0...0x24F: latin += 1
+            case 0x3400...0x9FFF, 0xF900...0xFAFF: cjk += 1
+            case 0x3040...0x30FF: kana += 1
+            case 0xAC00...0xD7AF: hangul += 1
+            default: break
+            }
+        }
+        switch translateLang {
+        case "zh-CN", "zh-TW": return kana > 0 || hangul > 0 || (latin >= 2 && latin >= cjk)
+        case "en": return cjk > 0 || kana > 0 || hangul > 0
+        case "ja": return hangul > 0 || latin >= 2 || (cjk > 0 && kana == 0)
+        case "ko": return kana > 0 || latin >= 2 || cjk > 0
+        default: return latin + cjk + kana + hangul > 0
         }
     }
     var engineName: String {
@@ -675,7 +721,10 @@ address = displayAddress
             }
         }
     }
-    private func aiTranslate(_ q: String, timeout: TimeInterval = 60) async -> String? {
+    var aiLangName: String {
+        ["zh-CN": "简体中文", "zh-TW": "繁體中文", "en": "English", "ja": "日本語", "ko": "한국어"][translateLang] ?? translateLang
+    }
+    private func aiChat(system: String, user: String, timeout: TimeInterval) async -> String? {
         let key = aiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let model = aiModel.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else {
@@ -689,10 +738,9 @@ address = displayAddress
         var req = URLRequest(url: url, timeoutInterval: timeout); req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        let langName = ["zh-CN": "简体中文", "zh-TW": "繁體中文", "en": "English", "ja": "日本語", "ko": "한국어"][translateLang] ?? translateLang
         let body: [String: Any] = ["model": model, "temperature": 0.2, "stream": false, "messages": [
-            ["role": "system", "content": "你是翻译引擎。把用户文本翻译为\(langName)，只输出译文，保留 @@@ 分隔符原样和数量，不要解释、不要加引号。"],
-            ["role": "user", "content": q]]]
+            ["role": "system", "content": system],
+            ["role": "user", "content": user]]]
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = timeout
@@ -729,6 +777,36 @@ address = displayAddress
             return nil
         }
     }
+    private func aiTranslate(_ q: String, timeout: TimeInterval = 60) async -> String? {
+        let system = "你是专业翻译引擎。把用户文本翻译为\(aiLangName)。只输出译文，不要解释、不要加引号、不要编号。原文不是\(aiLangName)时绝不能原样返回原文，即使原文很短也要翻译；专有名词、数字、链接可保留。"
+        return await aiChat(system: system, user: q, timeout: timeout)
+    }
+    // 批量翻译：JSON 数组进、JSON 数组出，长度顺序严格对齐；解析失败返回 nil 由上层逐条重翻
+    private func aiTranslateBatch(_ batch: [String]) async -> [String]? {
+        guard let input = try? JSONEncoder().encode(batch),
+              let inputStr = String(data: input, encoding: .utf8) else { return nil }
+        let system = "你是专业翻译引擎。用户给你一个 JSON 字符串数组，把每条逐条翻译为\(aiLangName)。只输出一个 JSON 字符串数组，长度和顺序与输入完全一致，不要解释、不要 markdown 代码块、不要编号。原文不是\(aiLangName)时绝不能原样返回原文，即使原文很短也要翻译；已是\(aiLangName)的原样保留；专有名词、数字、链接可保留。"
+        guard let out = await aiChat(system: system, user: inputStr, timeout: 60) else { return nil }
+        return Self.parseTranslatedArray(out, expected: batch.count)
+    }
+    static func parseTranslatedArray(_ out: String, expected: Int) -> [String]? {
+        var text = out.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("```") { // 去掉 markdown 代码块围栏
+            text = text.replacingOccurrences(of: "```json", with: "").replacingOccurrences(of: "```", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let lo = text.firstIndex(of: "["), let hi = text.lastIndex(of: "]"), lo < hi {
+            let json = String(text[lo...hi])
+            if let arr = try? JSONDecoder().decode([String].self, from: Data(json.utf8)), arr.count == expected {
+                return arr
+            }
+        }
+        if text.contains("@@@") { // 旧分隔符兜底
+            let split = text.components(separatedBy: "@@@").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            if split.count == expected { return split }
+        }
+        return nil
+    }
     func testAI() {
         guard !aiTesting else { return } // 防重复点叠任务
         aiTestGeneration += 1
@@ -748,7 +826,9 @@ address = displayAddress
             let out = await aiTranslate("Hello, world", timeout: 20)
             guard gen == aiTestGeneration, aiTesting else { return } // 已被看门狗判超时，迟到结果不覆盖
             aiTesting = false // 状态必复位
-            if let out {
+            if let out, out.trimmingCharacters(in: .whitespacesAndNewlines) == "Hello, world" {
+                aiTestStatus = "接口通了但模型返回原文没翻译，换个模型试试"
+            } else if let out {
                 aiTestStatus = "接口通了，译文：\(out.prefix(40))"
             } else {
                 aiTestStatus = translateStatus.isEmpty ? "测试失败：接口没返回结果，检查 API 地址、密钥和模型" : translateStatus
