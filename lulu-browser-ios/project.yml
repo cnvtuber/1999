@@ -1,0 +1,21 @@
+name: LuluBrowser
+options:
+  bundleIdPrefix: com.lulu
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  LuluBrowser:
+    type: application
+    platform: iOS
+    sources: [LuluBrowser]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.lulu.browser
+        PRODUCT_NAME: LuluBrowser
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        INFOPLIST_FILE: LuluBrowser/Info.plist
+        CODE_SIGNING_ALLOWED: NO
