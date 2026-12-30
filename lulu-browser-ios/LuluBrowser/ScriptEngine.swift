@@ -5,8 +5,11 @@ enum ScriptEngine {
     // 桌面版强制桌面布局：很多站不看 UA，只按 viewport 宽度/触摸/平台判断手机版。
     // 改 viewport meta 为 1280 让响应式站走桌面断点（innerWidth 随之变 1280），
     // 同时伪造 navigator/screen/touch/userAgentData，JS 探测也认桌面。
+    // initial-scale 必须按屏宽/1280 缩放（约 0.30），写 1 会让 1280 宽页面
+    // 以 1:1 显示、巨大裁切只露一角；缩放后整页宽度刚好贴满屏幕，可捏合放大。
     static let desktopJS = """
     (function(){if(window.__orangeDesktop)return;window.__orangeDesktop=1;
+    var SW=screen.width||390,SH=screen.height||844;
     var UA='Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15';
     function def(o,k,v){try{Object.defineProperty(o,k,{get:function(){return v},configurable:true})}catch(e){}}
     def(navigator,'userAgent',UA);def(navigator,'appVersion',UA.slice(8));
@@ -23,10 +26,15 @@ enum ScriptEngine {
       .replace(/\\(hover:\\s*none\\)/gi,'(hover: none) and (hover: hover)');return mm(s)}catch(e){return mm(q)}};
     function fixViewport(){try{var m=document.querySelector('meta[name="viewport"]');
       if(!m){m=document.createElement('meta');m.name='viewport';(document.head||document.documentElement).appendChild(m)}
-      var c='width=1280, initial-scale=1';if(m.getAttribute('content')!==c)m.setAttribute('content',c)}catch(e){}}
+      var land=Math.abs(window.orientation||0)===90;
+      var dw=land?Math.max(SW,SH):Math.min(SW,SH);
+      var s=Math.round(dw/1280*10000)/10000;
+      var c='width=1280, initial-scale='+s+', minimum-scale='+(Math.round(s*5000)/10000)+', maximum-scale=5, user-scalable=yes';
+      if(m.getAttribute('content')!==c)m.setAttribute('content',c)}catch(e){}}
     fixViewport();
     var obs=null;try{obs=new MutationObserver(fixViewport);
       obs.observe(document.documentElement,{childList:true,subtree:true})}catch(e){}
+    window.addEventListener('orientationchange',function(){setTimeout(fixViewport,300)});
     document.addEventListener('DOMContentLoaded',function(){fixViewport();
       setTimeout(function(){fixViewport();if(obs)obs.disconnect()},1500)});})();
     """

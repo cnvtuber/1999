@@ -75,6 +75,9 @@ enum SearchEngine: String, CaseIterable, Identifiable {
     @Published var aiModelsStatus = ""
     private var msToken = ""
     private var msTokenExpiry = Date.distantPast
+    private var lastGoogleAt = Date.distantPast
+    private var googleRateLimited = false
+    private var translateFallbackUsed = false
     @Published var extInstallMessage = ""
     @Published var extInstalling = false
     // iOS 18.4+ WKWebExtension 真跑的扩展 packageDir 集合；命中的扩展不再走兼容层注入/DNR 翻译，避免双跑
@@ -526,6 +529,7 @@ address = displayAddress
         guard let wv = webView else { translateStatus = "翻译失败：页面还没加载好"; return }
         isTranslating = true
         defer { isTranslating = false }
+        googleRateLimited = false; translateFallbackUsed = false
         translateStatus = "翻译中（\(engineName)）…"
         let collect = """
         (function(){var nodes=[];var w=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);var n;
@@ -551,7 +555,8 @@ address = displayAddress
         var failed = 0
         var done = 0
         var i = 0
-        let batchLimit = translateEngine == "ai" ? 600 : 900
+        // 谷歌免费接口易 429：分段减小到 350 字，请求间隔在 googleTranslate 内控制
+        let batchLimit = translateEngine == "ai" ? 600 : (translateEngine == "google" ? 350 : 900)
         while i < todo.count {
             var batchIdx: [Int] = []; var len = 0
             while i < todo.count && (batchIdx.isEmpty || len + texts[todo[i]].count < batchLimit) {
@@ -600,7 +605,8 @@ address = displayAddress
                 "(function(a){var c=0;if(window.__luluNodes)window.__luluNodes.forEach(function(x,i){if(a[i]&&a[i]!==x.nodeValue.trim()){var o=x.nodeValue;x.nodeValue=(o.match(/^\\s*/)[0])+a[i]+(o.match(/\\s*$/)[0]);c++}});return c})(\(json))") as? Int
             if let applied, applied > 0 {
                 isTranslated = true
-                translateStatus = failed > 0 ? "已翻译 \(applied) 处（\(engineName)，\(failed) 处失败）" : "已翻译 \(applied) 处（\(engineName)）"
+                let fb = translateFallbackUsed ? "，已自动切兜底引擎" : ""
+                translateStatus = failed > 0 ? "已翻译 \(applied) 处（\(engineName)\(fb)，\(failed) 处失败）" : "已翻译 \(applied) 处（\(engineName)\(fb)）"
             } else {
                 isTranslated = false
                 translateStatus = "翻译没生效：译文和原文一样或页面已变化，换个引擎试试"
@@ -638,11 +644,32 @@ address = displayAddress
         default: return await googleTranslate(q)
         }
     }
+    // AI 兜底：谷歌/微软失败时自动切 AI（需已填密钥），不让整页翻译直接死掉
+    private func aiFallback(_ q: String, reason: String) async -> String? {
+        guard !aiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            translateStatus = "\(reason)；AI 兜底需先在「设置 → 翻译」填密钥"
+            return nil
+        }
+        translateFallbackUsed = true
+        if let out = await aiTranslate(q) { return out }
+        let aiReason = translateStatus
+        translateStatus = "\(reason)；AI 兜底也失败：\(aiReason)"
+        return nil
+    }
     private func googleTranslate(_ q: String) async -> String? {
+        // 已被 429 限流：本轮剩余批次直接走微软，不再撞谷歌
+        if googleRateLimited {
+            translateFallbackUsed = true
+            return await microsoftTranslate(q)
+        }
+        // 请求间隔：距上次谷歌请求至少 450ms，降低 429 概率
+        let wait = 0.45 - Date().timeIntervalSince(lastGoogleAt)
+        if wait > 0 { try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000)) }
+        lastGoogleAt = Date()
         var c = URLComponents(string: "https://translate.googleapis.com/translate_a/single")!
         c.queryItems = [URLQueryItem(name: "client", value: "gtx"), URLQueryItem(name: "sl", value: "auto"),
                         URLQueryItem(name: "tl", value: translateLang), URLQueryItem(name: "dt", value: "t")]
-        guard let url = c.url else { return nil }
+        guard let url = c.url else { return await microsoftFallback(q, reason: "谷歌翻译地址不对") }
         var req = URLRequest(url: url, timeoutInterval: 20); req.httpMethod = "POST"
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
@@ -652,55 +679,85 @@ address = displayAddress
             let (data, resp) = try await URLSession.shared.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             guard code == 200 else {
-                translateStatus = code == 429 ? "谷歌翻译被限流（429），稍等或换微软/AI" : "谷歌翻译失败（HTTP \(code)），换个引擎试试"
-                return nil
+                if code == 429 { googleRateLimited = true }
+                return await microsoftFallback(q, reason: code == 429 ? "谷歌翻译被限流（429）" : "谷歌翻译失败（HTTP \(code)）")
             }
             guard let obj = try? JSONSerialization.jsonObject(with: data) as? [Any],
-                  let segs = obj.first as? [[Any]] else { translateStatus = "谷歌翻译返回格式不对，换个引擎试试"; return nil }
+                  let segs = obj.first as? [[Any]] else {
+                return await microsoftFallback(q, reason: "谷歌翻译返回格式不对")
+            }
             let out = segs.compactMap { $0.first as? String }.joined()
-            return out.isEmpty ? nil : out
+            if out.isEmpty { return await microsoftFallback(q, reason: "谷歌翻译返回空译文") }
+            return out
         } catch {
-            translateStatus = "谷歌翻译连不上：\(error.localizedDescription)"
-            return nil
+            return await microsoftFallback(q, reason: "谷歌翻译连不上：\(error.localizedDescription)")
         }
+    }
+    // 谷歌失败自动切微软兜底（微软再失败由其内部切 AI）
+    private func microsoftFallback(_ q: String, reason: String) async -> String? {
+        translateFallbackUsed = true
+        if let out = await microsoftTranslate(q) { return out }
+        let msReason = translateStatus
+        translateStatus = "\(reason)；微软兜底也失败：\(msReason)"
+        return nil
     }
     private func microsoftToken() async -> String? {
         if !msToken.isEmpty && Date() < msTokenExpiry { return msToken }
         guard let url = URL(string: "https://edge.microsoft.com/translate/auth") else { return nil }
-        var req = URLRequest(url: url, timeoutInterval: 15)
-        req.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36 Edg/120.0", forHTTPHeaderField: "User-Agent")
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              (resp as? HTTPURLResponse)?.statusCode == 200,
-              let tok = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              tok.split(separator: ".").count == 3 else { return nil }
-        msToken = tok; msTokenExpiry = Date().addingTimeInterval(480)
-        return tok
+        // 补齐 Edge 浏览器头：只带 UA 时部分地区/风控下取不到令牌
+        let uas = [
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
+        ]
+        for ua in uas {
+            var req = URLRequest(url: url, timeoutInterval: 15)
+            req.setValue(ua, forHTTPHeaderField: "User-Agent")
+            req.setValue("*/*", forHTTPHeaderField: "Accept")
+            req.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
+            req.setValue("https://www.bing.com/translator", forHTTPHeaderField: "Referer")
+            req.setValue("https://www.bing.com", forHTTPHeaderField: "Origin")
+            req.setValue("\"Microsoft Edge\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"", forHTTPHeaderField: "sec-ch-ua")
+            req.setValue("?0", forHTTPHeaderField: "sec-ch-ua-mobile")
+            req.setValue("\"Windows\"", forHTTPHeaderField: "sec-ch-ua-platform")
+            req.setValue("empty", forHTTPHeaderField: "Sec-Fetch-Dest")
+            req.setValue("cors", forHTTPHeaderField: "Sec-Fetch-Mode")
+            req.setValue("cross-site", forHTTPHeaderField: "Sec-Fetch-Site")
+            guard let (data, resp) = try? await URLSession.shared.data(for: req),
+                  (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let tok = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  tok.split(separator: ".").count == 3 else { continue }
+            msToken = tok; msTokenExpiry = Date().addingTimeInterval(480)
+            return tok
+        }
+        return nil
     }
     private func microsoftTranslate(_ q: String) async -> String? {
-        // 正确流程：先取 Edge 免费 JWT，再调 api-edge 认知翻译接口（旧版地址/无令牌必失败）
+        // 正确流程：先取 Edge 免费 JWT，再调 api-edge 认知翻译接口；取不到令牌自动切 AI 兜底
         guard let tok = await microsoftToken() else {
-            translateStatus = "微软翻译取不到令牌（网络/地区限制），换谷歌/AI 试试"; return nil
+            return await aiFallback(q, reason: "微软翻译取不到令牌（网络/地区限制）")
         }
         let to = translateLang == "zh-CN" ? "zh-Hans" : (translateLang == "zh-TW" ? "zh-Hant" : translateLang)
-        guard let url = URL(string: "https://api-edge.cognitive.microsofttranslator.com/translate?api-version=3.0&to=\(to)") else { return nil }
+        guard let url = URL(string: "https://api-edge.cognitive.microsofttranslator.com/translate?api-version=3.0&to=\(to)") else {
+            return await aiFallback(q, reason: "微软翻译地址不对")
+        }
         var req = URLRequest(url: url, timeoutInterval: 20); req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
+        req.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0", forHTTPHeaderField: "User-Agent")
         req.httpBody = try? JSONSerialization.data(withJSONObject: [["Text": q]])
         do {
             let (data, resp) = try await URLSession.shared.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if code == 401 || code == 403 { msToken = ""; msTokenExpiry = .distantPast }
-            guard code == 200 else { translateStatus = "微软翻译失败（HTTP \(code)），换个引擎试试"; return nil }
+            guard code == 200 else { return await aiFallback(q, reason: "微软翻译失败（HTTP \(code)）") }
             guard let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
                   let tr = arr.first?["translations"] as? [[String: Any]],
                   let text = tr.first?["text"] as? String, !text.isEmpty else {
-                translateStatus = "微软翻译返回格式不对，换个引擎试试"; return nil
+                return await aiFallback(q, reason: "微软翻译返回格式不对")
             }
             return text
         } catch {
-            translateStatus = "微软翻译连不上：\(error.localizedDescription)"
-            return nil
+            return await aiFallback(q, reason: "微软翻译连不上：\(error.localizedDescription)")
         }
     }
     // 规范化 AI 接口地址：容忍没填 /v1、填了完整 /chat/completions、多余斜杠/空格
