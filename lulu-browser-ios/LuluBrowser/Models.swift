@@ -1,7 +1,25 @@
 import Foundation
 
 struct Bookmark: Codable, Identifiable { var id = UUID(); var title: String; var url: String; var folder: String? = nil }
-struct TabState: Codable, Identifiable { var id = UUID(); var url: String; var title: String = "" }
+struct TabState: Codable, Identifiable {
+    var id = UUID(); var url: String = ""; var title: String = ""; var isPrivate: Bool = false
+    init(id: UUID = UUID(), url: String = "", title: String = "", isPrivate: Bool = false) {
+        self.id = id; self.url = url; self.title = title; self.isPrivate = isPrivate
+    }
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        url = try c.decodeIfPresent(String.self, forKey: .url) ?? ""
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        isPrivate = try c.decodeIfPresent(Bool.self, forKey: .isPrivate) ?? false
+    }
+}
+struct HistoryItem: Codable, Identifiable { var id = UUID(); var title: String; var url: String; var date: Date = Date() }
+struct DownloadItem: Codable, Identifiable {
+    var id = UUID(); var name: String; var url: String; var path: String = ""
+    var size: Int64 = 0; var date: Date = Date(); var done: Bool = false
+}
+struct Shortcut: Codable, Identifiable { var id = UUID(); var title: String; var url: String }
 
 struct UserScript: Codable, Identifiable {
     var id = UUID(); var name: String; var code: String; var enabled: Bool = true
@@ -48,9 +66,28 @@ struct UserScript: Codable, Identifiable {
 }
 
 struct Persisted: Codable {
-    var tabs: [TabState] = [TabState(url: "https://haijiao.com/home")]
+    var tabs: [TabState] = [TabState()]
     var activeTab: Int = 0
-    var bookmarks: [Bookmark] = [Bookmark(title: "海角", url: "https://haijiao.com/home")]
+    var bookmarks: [Bookmark] = []
     var scripts: [UserScript] = []
     var gmValues: [String: String] = [:]
+    var history: [HistoryItem] = []
+    var downloads: [DownloadItem] = []
+    var shortcuts: [Shortcut] = []
+    init() {}
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        tabs = try c.decodeIfPresent([TabState].self, forKey: .tabs) ?? [TabState()]
+        if tabs.isEmpty { tabs = [TabState()] }
+        activeTab = min(try c.decodeIfPresent(Int.self, forKey: .activeTab) ?? 0, tabs.count - 1)
+        bookmarks = try c.decodeIfPresent([Bookmark].self, forKey: .bookmarks) ?? []
+        scripts = try c.decodeIfPresent([UserScript].self, forKey: .scripts) ?? []
+        gmValues = try c.decodeIfPresent([String: String].self, forKey: .gmValues) ?? [:]
+        history = try c.decodeIfPresent([HistoryItem].self, forKey: .history) ?? []
+        downloads = try c.decodeIfPresent([DownloadItem].self, forKey: .downloads) ?? []
+        shortcuts = try c.decodeIfPresent([Shortcut].self, forKey: .shortcuts) ?? []
+        // 清理旧版本默认固定网页
+        bookmarks.removeAll { $0.url.contains("haijiao.com") && $0.title == "海角" }
+        for i in tabs.indices where tabs[i].url.contains("haijiao.com/home") { tabs[i].url = ""; tabs[i].title = "" }
+    }
 }

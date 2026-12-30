@@ -8,44 +8,115 @@ struct WebView: UIViewRepresentable {
         let cfg = WKWebViewConfiguration()
         cfg.allowsInlineMediaPlayback = true
         cfg.mediaTypesRequiringUserActionForPlayback = []
+        if store.isPrivate { cfg.websiteDataStore = .nonPersistent() }
         let handler = GMHandler(); handler.store = store
         cfg.userContentController.add(handler, name: "gm")
         let wv = WKWebView(frame: .zero, configuration: cfg)
         wv.navigationDelegate = context.coordinator
         wv.uiDelegate = context.coordinator
         wv.allowsBackForwardNavigationGestures = true
+        wv.scrollView.backgroundColor = .systemBackground
+        let refresh = UIRefreshControl()
+        refresh.addTarget(context.coordinator, action: #selector(Coordinator.pullRefresh(_:)), for: .valueChanged)
+        wv.scrollView.refreshControl = refresh
+        context.coordinator.observe(wv)
         store.webView = wv
+        store.applyUA()
         if let u = store.activeURL { store.load(u) }
         return wv
     }
     func updateUIView(_ wv: WKWebView, context: Context) {}
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         let store: Store
+        private var obs: [NSKeyValueObservation] = []
         init(store: Store) { self.store = store }
-        func sync(_ wv: WKWebView) {
+        @objc func pullRefresh(_ r: UIRefreshControl) {
+            store.webView?.reload()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { r.endRefreshing() }
+        }
+        func observe(_ wv: WKWebView) {
+            obs.append(wv.observe(\.estimatedProgress) { [weak self] w, _ in
+                Task { @MainActor in self?.store.progress = w.estimatedProgress; self?.store.isLoading = w.isLoading }
+            })
+            obs.append(wv.observe(\.isLoading) { [weak self] w, _ in
+                Task { @MainActor in self?.store.isLoading = w.isLoading }
+            })
+            obs.append(wv.observe(\.title) { [weak self] w, _ in
+                Task { @MainActor in self?.store.pageTitle = w.title ?? "" }
+            })
+        }
+        func sync(_ wv: WKWebView, record: Bool) {
             Task { @MainActor in
                 store.canBack = wv.canGoBack; store.canForward = wv.canGoForward
-                if let u = wv.url {
-                    store.address = u.absoluteString
+                store.isLoading = wv.isLoading; store.pageTitle = wv.title ?? ""
+                if let u = wv.url, u.scheme == "http" || u.scheme == "https" {
                     if store.data.tabs.indices.contains(store.data.activeTab) {
                         store.data.tabs[store.data.activeTab].url = u.absoluteString
                         store.data.tabs[store.data.activeTab].title = wv.title ?? ""
-                        store.save()
                     }
+                    store.address = u.host ?? u.absoluteString
+                    if record { store.recordHistory(title: wv.title ?? "", url: u) } else { store.save() }
+                    fetchFavicon(wv, page: u)
                 }
             }
         }
-        func webView(_ wv: WKWebView, didFinish n: WKNavigation!) { sync(wv) }
-        func webView(_ wv: WKWebView, didCommit n: WKNavigation!) { sync(wv) }
+        func fetchFavicon(_ wv: WKWebView, page: URL) {
+            let js = "(function(){var l=document.querySelector('link[rel~=\"icon\"]');return l?l.href:''})()"
+            wv.evaluateJavaScript(js) { [weak self] v, _ in
+                Task { @MainActor in
+                    if let s = v as? String, !s.isEmpty { self?.store.faviconURL = s }
+                    else if let host = page.host { self?.store.faviconURL = "https://\(host)/favicon.ico" }
+                }
+            }
+        }
+        func webView(_ wv: WKWebView, didFinish n: WKNavigation!) {
+            sync(wv, record: true); store.applyFont()
+        }
+        func webView(_ wv: WKWebView, didCommit n: WKNavigation!) { sync(wv, record: false) }
+        func webView(_ wv: WKWebView, didFail n: WKNavigation!, withError e: Error) { sync(wv, record: false) }
         func webView(_ wv: WKWebView, decidePolicyFor action: WKNavigationAction,
                      decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-            if action.targetFrame == nil, let u = action.request.url {
-                Task { @MainActor in store.navigate(u.absoluteString) }
+            if action.targetFrame == nil, let u = action.request.url,
+               u.scheme == "http" || u.scheme == "https" {
+                Task { @MainActor in store.newTab(u.absoluteString, isPrivate: store.isPrivate) }
                 decisionHandler(.cancel); return
             }
             decisionHandler(.allow)
         }
+        func webView(_ wv: WKWebView, decidePolicyFor response: WKNavigationResponse,
+                     decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+            if !response.canShowMIMEType, let u = response.response.url {
+                Task { @MainActor in store.startDownload(u) }
+                decisionHandler(.cancel); return
+            }
+            decisionHandler(.allow)
+        }
+        func webView(_ wv: WKWebView, contextMenuConfigurationForElement elementInfo: WKContextMenuElementInfo,
+                     completionHandler: @escaping (UIContextMenuConfiguration?) -> Void) {
+            guard let link = elementInfo.linkURL else { completionHandler(nil); return }
+            let store = self.store
+            let cfg = UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
+                let open = UIAction(title: "在新标签页打开", image: UIImage(systemName: "plus.square.on.square")) { _ in
+                    Task { @MainActor in store.newTab(link.absoluteString, isPrivate: store.isPrivate) }
+                }
+                let copy = UIAction(title: "复制链接", image: UIImage(systemName: "doc.on.doc")) { _ in
+                    UIPasteboard.general.string = link.absoluteString
+                }
+                let dl = UIAction(title: "下载链接", image: UIImage(systemName: "arrow.down.circle")) { _ in
+                    Task { @MainActor in store.startDownload(link) }
+                }
+                let share = UIAction(title: "分享链接", image: UIImage(systemName: "square.and.arrow.up")) { _ in
+                    let vc = UIActivityViewController(activityItems: [link], applicationActivities: nil)
+                    UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+                        .first?.windows.first?.rootViewController?.present(vc, animated: true)
+                }
+                return UIMenu(title: link.absoluteString, children: [open, copy, dl, share])
+            }
+            completionHandler(cfg)
+        }
         func webView(_ wv: WKWebView, runJavaScriptAlertPanelWithMessage m: String,
                      initiatedByFrame f: WKFrameInfo, completionHandler: @escaping () -> Void) { completionHandler() }
+        func webView(_ wv: WKWebView, runJavaScriptConfirmPanelWithMessage m: String,
+                     initiatedByFrame f: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) { completionHandler(true) }
     }
 }

@@ -4,25 +4,52 @@ import UniformTypeIdentifiers
 struct TabsSheet: View {
     @EnvironmentObject var store: Store
     @Environment(\.dismiss) var dismiss
+    let cols = [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)]
     var body: some View {
         NavigationView {
-            List {
-                ForEach(Array(store.data.tabs.enumerated()), id: \.element.id) { i, tab in
-                    HStack {
-                        VStack(alignment: .leading) {
-                            Text(tab.title.isEmpty ? tab.url : tab.title).lineLimit(1)
-                            Text(tab.url).font(.caption).foregroundColor(.gray).lineLimit(1)
+            ScrollView {
+                LazyVGrid(columns: cols, spacing: 14) {
+                    ForEach(Array(store.data.tabs.enumerated()), id: \.element.id) { i, tab in
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 6) {
+                                FaviconView(urlString: tab.url.isEmpty ? nil : "https://\(URL(string: tab.url)?.host ?? "")/favicon.ico", size: 16)
+                                Text(tab.title.isEmpty ? (tab.url.isEmpty ? "新标签页" : (URL(string: tab.url)?.host ?? tab.url)) : tab.title)
+                                    .font(.caption.bold()).lineLimit(1)
+                                Spacer()
+                                Button { store.closeTab(i) } label: {
+                                    Image(systemName: "xmark").font(.caption2.bold()).foregroundColor(.secondary)
+                                }
+                            }
+                            HStack(spacing: 4) {
+                                if tab.isPrivate {
+                                    Label("无痕", systemImage: "eyeglasses").font(.caption2).foregroundColor(.secondary)
+                                }
+                                Text(tab.url.isEmpty ? "about:blank" : tab.url)
+                                    .font(.caption2).foregroundColor(.secondary).lineLimit(2)
+                            }
+                            Spacer(minLength: 18)
                         }
-                        Spacer()
-                        if i == store.data.activeTab { Image(systemName: "checkmark.circle.fill").foregroundColor(.orange) }
+                        .padding(12).frame(height: 110, alignment: .topLeading)
+                        .background(Color(.secondarySystemBackground))
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                        .overlay(RoundedRectangle(cornerRadius: 14)
+                            .stroke(i == store.data.activeTab ? Theme.accent : Color.clear, lineWidth: 2))
+                        .contentShape(Rectangle())
+                        .onTapGesture { store.switchTab(i); dismiss() }
                     }
-                    .contentShape(Rectangle())
-                    .onTapGesture { store.switchTab(i); dismiss() }
-                    .swipeActions { Button("关闭", role: .destructive) { store.closeTab(i) } }
+                }.padding(16)
+            }
+            .navigationTitle("标签页 (\(store.data.tabs.count))")
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button { store.newTab(isPrivate: true); dismiss() } label: {
+                        Label("无痕", systemImage: "eyeglasses")
+                    }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button { store.newTab(); dismiss() } label: { Image(systemName: "plus") }
                 }
             }
-            .navigationTitle("标签页")
-            .toolbar { Button("新标签") { store.newTab(); dismiss() } }
         }
     }
 }
@@ -109,32 +136,201 @@ struct BookmarkExportDoc: FileDocument {
 struct MenuSheet: View {
     @EnvironmentObject var store: Store
     @Environment(\.dismiss) var dismiss
+    var open: (BrowserView.SheetKind) -> Void
+    @State var showShare = false
+    @State var copied = false
+    let cols = [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())]
+    var body: some View {
+        NavigationView {
+            ScrollView {
+                VStack(spacing: 18) {
+                    LazyVGrid(columns: cols, spacing: 18) {
+                        item("plus.square", "新标签") { store.newTab(); dismiss() }
+                        item("eyeglasses", "无痕标签") { store.newTab(isPrivate: true); dismiss() }
+                        item("clock.arrow.circlepath", "历史记录") { open(.history) }
+                        item("star", "收藏夹") { open(.bookmarks) }
+                        item("arrow.down.circle", "下载") { open(.downloads) }
+                        item("bolt", "油猴脚本") { open(.scripts) }
+                        item("film", "视频嗅探") { open(.videos) }
+                        item("gearshape", "设置") { open(.settings) }
+                    }
+                    List {
+                        Section {
+                            row(store.isBookmarked ? "star.fill" : "star",
+                                store.isBookmarked ? "取消收藏" : "添加到收藏") { store.toggleBookmark() }
+                            row("square.and.arrow.up", "分享") { showShare = true }
+                            row("doc.on.doc", copied ? "已复制" : "复制链接") {
+                                UIPasteboard.general.string = store.activeURL?.absoluteString ?? ""
+                                copied = true
+                            }
+                            row("arrow.clockwise", "刷新") { store.webView?.reload(); dismiss() }
+                        }
+                        Section {
+                            Toggle(isOn: $store.desktopMode) {
+                                Label("桌面版网站", systemImage: "desktopcomputer")
+                            }
+                            HStack {
+                                Label("字体大小", systemImage: "textformat.size")
+                                Spacer()
+                                Button { store.fontScale = max(0.8, store.fontScale - 0.1) } label: { Image(systemName: "minus.circle") }
+                                Text("\(Int(store.fontScale * 100))%").font(.caption).frame(width: 44)
+                                Button { store.fontScale = min(1.6, store.fontScale + 0.1) } label: { Image(systemName: "plus.circle") }
+                            }
+                            row("magnifyingglass", "页内查找") { store.findRequested = true; dismiss() }
+                            row("character.book.closed", store.isTranslated ? "显示原文" : "翻译此页") { store.translatePage(); dismiss() }
+                            row("doc.plaintext", "阅读模式") { store.readerMode(); dismiss() }
+                            row("safari", "在 Safari 打开") {
+                                if let u = store.activeURL { UIApplication.shared.open(u) }
+                            }
+                        }
+                        if !store.menuCommands.isEmpty {
+                            Section("脚本菜单") {
+                                ForEach(Array(store.menuCommands.enumerated()), id: \.offset) { _, cmd in
+                                    Label("\(cmd.script)：\(cmd.title)", systemImage: "bolt")
+                                }
+                            }
+                        }
+                        if !store.consoleLog.isEmpty {
+                            Section("脚本日志") {
+                                ForEach(Array(store.consoleLog.suffix(30).enumerated()), id: \.offset) { _, l in
+                                    Text(l).font(.caption)
+                                }
+                            }
+                        }
+                    }
+                    .frame(minHeight: 420)
+                    .scrollDisabled(true)
+                }.padding(.top, 16)
+            }
+            .navigationTitle("菜单")
+            .sheet(isPresented: $showShare) {
+                if let u = store.activeURL { ShareSheet(items: [u]) }
+            }
+        }
+    }
+    func item(_ icon: String, _ title: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 7) {
+                Image(systemName: icon).font(.title3).foregroundColor(Theme.accent)
+                    .frame(width: 52, height: 52)
+                    .background(Color(.secondarySystemBackground))
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                Text(title).font(.caption).foregroundColor(.primary)
+            }
+        }
+    }
+    func row(_ icon: String, _ title: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) { Label(title, systemImage: icon).foregroundColor(.primary) }
+    }
+}
+
+struct HistorySheet: View {
+    @EnvironmentObject var store: Store
+    @Environment(\.dismiss) var dismiss
     var body: some View {
         NavigationView {
             List {
-                if !store.menuCommands.isEmpty {
-                    Section("脚本菜单") {
-                        ForEach(Array(store.menuCommands.enumerated()), id: \.offset) { _, cmd in
-                            Text("\(cmd.script)：\(cmd.title)")
+                if store.data.history.isEmpty {
+                    Text("暂无历史记录").foregroundColor(.secondary)
+                }
+                ForEach(store.data.history) { h in
+                    HStack(spacing: 10) {
+                        FaviconView(urlString: "https://\(URL(string: h.url)?.host ?? "")/favicon.ico", size: 18)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(h.title).lineLimit(1)
+                            Text(h.url).font(.caption).foregroundColor(.secondary).lineLimit(1)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture { store.navigate(h.url); dismiss() }
+                }
+                .onDelete { store.data.history.remove(atOffsets: $0); store.save() }
+            }
+            .navigationTitle("历史记录")
+            .toolbar {
+                Button("清除全部", role: .destructive) { store.data.history = []; store.save() }
+            }
+        }
+    }
+}
+
+struct DownloadsSheet: View {
+    @EnvironmentObject var store: Store
+    @State var shareFile: URL?
+    var body: some View {
+        NavigationView {
+            List {
+                if store.data.downloads.isEmpty {
+                    Text("暂无下载").foregroundColor(.secondary)
+                }
+                ForEach(store.data.downloads) { d in
+                    HStack(spacing: 10) {
+                        Image(systemName: d.done ? "doc.fill" : "arrow.down.circle")
+                            .foregroundColor(d.done ? Theme.accent : .secondary)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(d.name).lineLimit(1)
+                            Text(d.done ? ByteCountFormatter.string(fromByteCount: d.size, countStyle: .file) : "下载中或失败")
+                                .font(.caption).foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        if d.done {
+                            Button { shareFile = URL(fileURLWithPath: d.path) } label: {
+                                Image(systemName: "square.and.arrow.up")
+                            }
                         }
                     }
                 }
-                Section {
-                    Button("刷新") { store.webView?.reload(); dismiss() }
-                    Button("复制链接") { UIPasteboard.general.string = store.address }
-                    Button("在 Safari 打开") {
-                        if let u = store.activeURL { UIApplication.shared.open(u) }
+                .onDelete { store.data.downloads.remove(atOffsets: $0); store.save() }
+            }
+            .navigationTitle("下载")
+            .sheet(item: Binding(get: { shareFile.map { ShareFile(url: $0) } }, set: { shareFile = $0?.url })) { f in
+                ShareSheet(items: [f.url])
+            }
+        }
+    }
+    struct ShareFile: Identifiable { var url: URL; var id: String { url.path } }
+}
+
+struct SettingsSheet: View {
+    @EnvironmentObject var store: Store
+    @State var cleared = false
+    var body: some View {
+        NavigationView {
+            Form {
+                Section("搜索引擎") {
+                    Picker("默认搜索引擎", selection: $store.searchEngine) {
+                        ForEach(SearchEngine.allCases) { e in Text(e.rawValue).tag(e) }
                     }
                 }
-                if !store.consoleLog.isEmpty {
-                    Section("脚本日志") {
-                        ForEach(Array(store.consoleLog.suffix(50).enumerated()), id: \.offset) { _, l in
-                            Text(l).font(.caption)
-                        }
+                Section("浏览") {
+                    Toggle(isOn: $store.desktopMode) { Label("默认桌面版网站", systemImage: "desktopcomputer") }
+                    Toggle(isOn: $store.sniffEnabled) { Label("视频嗅探", systemImage: "film") }
+                    HStack {
+                        Label("字体大小", systemImage: "textformat.size")
+                        Slider(value: $store.fontScale, in: 0.8...1.6, step: 0.1)
+                        Text("\(Int(store.fontScale * 100))%").font(.caption)
                     }
+                }
+                Section("翻译") {
+                    Picker("目标语言", selection: $store.translateLang) {
+                        Text("简体中文").tag("zh-CN")
+                        Text("繁體中文").tag("zh-TW")
+                        Text("English").tag("en")
+                        Text("日本語").tag("ja")
+                        Text("한국어").tag("ko")
+                    }
+                }
+                Section("数据") {
+                    Button("清除历史记录", role: .destructive) { store.data.history = []; store.save(); cleared = true }
+                    Button("清除缓存与 Cookie", role: .destructive) { store.clearBrowsingData(); cleared = true }
+                    if cleared { Text("已清除").font(.caption).foregroundColor(.green) }
+                }
+                Section("关于") {
+                    LabeledContent("版本", value: "1.1.0")
+                    LabeledContent("内核", value: "WebKit")
                 }
             }
-            .navigationTitle("菜单")
+            .navigationTitle("设置")
         }
     }
 }
