@@ -41,9 +41,10 @@ struct TabsSheet: View {
                                     Spacer()
                                     Button { store.closeTab(i) } label: {
                                         Image(systemName: "xmark").font(.caption2.bold()).foregroundColor(.secondary)
-                                            .frame(width: 22, height: 22)
+                                            .frame(width: 30, height: 30)
                                             .background(Color(.secondarySystemBackground)).clipShape(Circle())
-                                    }
+                                            .contentShape(Circle())
+                                    }.buttonStyle(.borderless)
                                 }.padding(9)
                                 ZStack {
                                     if let d = store.snapshots[tab.id.uuidString], let img = UIImage(data: d) {
@@ -57,6 +58,8 @@ struct TabsSheet: View {
                                         }
                                     }
                                 }.frame(height: 150).clipped()
+                                    .contentShape(Rectangle())
+                                    .onTapGesture { store.switchTab(i); dismiss() }
                             }
                             .background(Theme.card)
                             .clipShape(RoundedRectangle(cornerRadius: 16))
@@ -64,7 +67,6 @@ struct TabsSheet: View {
                             .overlay(RoundedRectangle(cornerRadius: 16)
                                 .stroke(i == store.data.activeTab ? Theme.accent : Color.clear, lineWidth: 2.5))
                             .contentShape(Rectangle())
-                            .onTapGesture { store.switchTab(i); dismiss() }
                         }
                     }.padding(16)
                 }

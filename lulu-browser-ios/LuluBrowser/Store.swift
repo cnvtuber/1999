@@ -192,13 +192,17 @@ enum SearchEngine: String, CaseIterable, Identifiable {
     }
     func closeTab(_ i: Int) {
         guard data.tabs.indices.contains(i) else { return }
-        if data.tabs.count == 1 { data.tabs = [TabState()]; data.activeTab = 0 }
-        else {
-            data.tabs.remove(at: i)
-            data.activeTab = min(data.activeTab, data.tabs.count - 1)
-        }
+        let wasActive = i == data.activeTab
+        snapshots.removeValue(forKey: data.tabs[i].id.uuidString)
+        data.tabs.remove(at: i)
+        if data.tabs.isEmpty { data.tabs = [TabState()]; data.activeTab = 0 }
+        else if i < data.activeTab { data.activeTab -= 1 }
+        else { data.activeTab = min(data.activeTab, data.tabs.count - 1) }
         save(); address = displayAddress
-        if let u = activeURL { load(u) }
+        if wasActive {
+            pageTitle = activeTab?.title ?? ""; faviconURL = nil; videos = []
+            if let u = activeURL { load(u) } else { webView?.load(URLRequest(url: URL(string: "about:blank")!)) }
+        }
     }
     func toggleBookmark() {
         guard let u = activeURL else { return }
