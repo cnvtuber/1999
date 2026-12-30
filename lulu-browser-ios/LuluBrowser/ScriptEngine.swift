@@ -40,7 +40,7 @@ enum ScriptEngine {
     @MainActor static func install(into wv: WKWebView, url: URL, store: Store) {
         let applicable = store.data.scripts.filter { $0.enabled && $0.applies(to: url) }.map { $0.id.uuidString }
         let isStorePage = url.host == "chromewebstore.google.com"
-        let key = "\(store.injectionRevision)|\(store.sniffEnabled)|\(applicable.joined(separator: ","))|\(isStorePage)"
+        let key = "\(store.injectionRevision)|\(store.sniffEnabled)|\(applicable.joined(separator: ","))|\(isStorePage)|\(store.nativeExtKeys.sorted().joined(separator: ","))"
         let cc = wv.configuration.userContentController
         cc.removeAllUserScripts()
         if key == cacheKey {
@@ -62,7 +62,7 @@ enum ScriptEngine {
         }
         // 扩展：全部注入 + JS 运行时按 location 匹配守卫。
         // 这样站内跳转/刷新/重定向到新域名也生效，不再只认首次 load 的 URL。
-        for ext in store.data.extensions where ext.enabled && !ext.contentJS.isEmpty {
+        for ext in store.data.extensions where ext.enabled && !ext.contentJS.isEmpty && !store.nativeExtKeys.contains(ext.packageDir) {
             add(WKUserScript(source: ExtensionInstaller.chromeShim(extID: ext.extID),
                                           injectionTime: .atDocumentStart, forMainFrameOnly: false))
             add(WKUserScript(source: ExtensionInstaller.guardedJS(ext),

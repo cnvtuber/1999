@@ -67,6 +67,16 @@ enum SearchEngine: String, CaseIterable, Identifiable {
     @Published var translateStatus = ""
     @Published var extInstallMessage = ""
     @Published var extInstalling = false
+    // iOS 18.4+ WKWebExtension 真跑的扩展 packageDir 集合；命中的扩展不再走兼容层注入/DNR 翻译，避免双跑
+    @Published var nativeExtKeys: Set<String> = []
+    var webExtHost: AnyObject?
+    func syncNativeExtensions() {
+        if #available(iOS 18.4, *) {
+            let host = (webExtHost as? OrangeWebExtensionHost) ?? OrangeWebExtensionHost()
+            host.store = self; webExtHost = host; host.sync()
+        }
+    }
+    func nativeHost() -> AnyObject? { syncNativeExtensions(); return webExtHost }
     var injectionRevision = 0
     private var saveWork: DispatchWorkItem?
     private var rulesTask: Task<Void, Never>?
@@ -83,6 +93,9 @@ enum SearchEngine: String, CaseIterable, Identifiable {
         cfg.allowsInlineMediaPlayback = true
         cfg.mediaTypesRequiringUserActionForPlayback = []
         if tab.isPrivate { cfg.websiteDataStore = .nonPersistent() }
+        else if #available(iOS 18.4, *), let host = nativeHost() as? OrangeWebExtensionHost {
+            cfg.webExtensionController = host.controller
+        }
         let handler = GMHandler(); handler.store = self
         cfg.userContentController.add(handler, name: "gm")
         let wv = WKWebView(frame: .zero, configuration: cfg)
@@ -95,6 +108,9 @@ enum SearchEngine: String, CaseIterable, Identifiable {
         wv.scrollView.refreshControl = refresh
         coord.observe(wv)
         tabWebViews[tab.id] = wv; tabCoordinators[tab.id] = coord
+        if #available(iOS 18.4, *), let host = webExtHost as? OrangeWebExtensionHost {
+            host.didOpenTab(tab.id); host.didActivateTab(tab.id)
+        }
         applyUA(); refreshContentRules()
         objectWillChange.send()
         return wv
@@ -110,7 +126,7 @@ enum SearchEngine: String, CaseIterable, Identifiable {
         // 删除的扩展清掉编译缓存，避免残留规则与内存占用
         let liveKeys = Set(data.extensions.map { $0.extID.isEmpty ? $0.id.uuidString : $0.extID })
         compiledRuleLists = compiledRuleLists.filter { liveKeys.contains($0.key) }
-        let exts = data.extensions.filter { $0.enabled && !$0.blockRulesJSON.isEmpty }
+        let exts = data.extensions.filter { $0.enabled && !$0.blockRulesJSON.isEmpty && !nativeExtKeys.contains($0.packageDir) }
         rulesTask = Task { @MainActor in
             var lists: [WKContentRuleList] = []
             for ext in exts {
@@ -168,6 +184,7 @@ enum SearchEngine: String, CaseIterable, Identifiable {
         googleSync.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
         if let d = try? Data(contentsOf: file), let p = try? JSONDecoder().decode(Persisted.self, from: d) { data = p }
         address = displayAddress
+        syncNativeExtensions()
     }
     func load() {
         if let d = try? Data(contentsOf: file), let p = try? JSONDecoder().decode(Persisted.self, from: d) { data = p }
@@ -215,6 +232,7 @@ enum SearchEngine: String, CaseIterable, Identifiable {
     }
     // 扩展/脚本安装、开关、删除后立即重注入并刷新当前页（旧版只在地址栏跳转时注入，刷新不生效）
     func refreshInjections() {
+        syncNativeExtensions()
         injectionRevision += 1
         save()
         refreshContentRules()
@@ -225,6 +243,9 @@ enum SearchEngine: String, CaseIterable, Identifiable {
     // 避免绑定数组在删除瞬间访问已移除元素闪退。
     func deleteExtensions(ids: Set<UUID>) {
         guard !ids.isEmpty else { return }
+        for ext in data.extensions where ids.contains(ext.id) {
+            ExtensionInstaller.removePackage(ext.packageDir)
+        }
         data.extensions.removeAll { ids.contains($0.id) }
         saveNow()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
@@ -269,6 +290,9 @@ enum SearchEngine: String, CaseIterable, Identifiable {
         captureSnapshot()
         guard data.tabs.indices.contains(i) else { return }
         data.activeTab = i; save()
+        if #available(iOS 18.4, *), let host = webExtHost as? OrangeWebExtensionHost, let t = activeTab {
+            host.didActivateTab(t.id)
+        }
         address = displayAddress; pageTitle = activeTab?.title ?? ""; faviconURL = nil; videos = []
         // 常驻：已有 WebView 直接显示不重载；没有才创建并加载
         if let wv = webView {
@@ -287,6 +311,9 @@ enum SearchEngine: String, CaseIterable, Identifiable {
             wv.configuration.userContentController.removeScriptMessageHandler(forName: "gm")
         }
         tabCoordinators.removeValue(forKey: closedID)
+        if #available(iOS 18.4, *), let host = webExtHost as? OrangeWebExtensionHost {
+            host.didCloseTab(closedID)
+        }
         data.tabs.remove(at: i)
         if data.tabs.isEmpty {
             // 没有其他标签：自动新建起始页并设为当前页，界面随即进入起始页。

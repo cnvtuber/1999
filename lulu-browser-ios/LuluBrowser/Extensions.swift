@@ -18,6 +18,8 @@ struct BrowserExtension: Codable, Identifiable {
     // declarativeNetRequest 静态规则翻译成的 WKContentRuleList JSON（去广告扩展核心）
     var blockRulesJSON: String = ""
     var blockRuleCount: Int = 0
+    // 解包落盘目录名（Documents/Extensions/<packageDir>），iOS 18.4+ 交给 WKWebExtension 真跑
+    var packageDir: String = ""
     init(id: UUID = UUID(), extID: String = "", name: String, desc: String = "", version: String = "1.0",
          enabled: Bool = true, matches: [String] = ["*://*/*"], category: String = "工具",
          icon: String = "puzzlepiece.extension.fill", contentJS: String = "", popupHTML: String = "",
@@ -44,6 +46,7 @@ struct BrowserExtension: Codable, Identifiable {
         excludeMatches = try c.decodeIfPresent([String].self, forKey: .excludeMatches) ?? []
         blockRulesJSON = try c.decodeIfPresent(String.self, forKey: .blockRulesJSON) ?? ""
         blockRuleCount = try c.decodeIfPresent(Int.self, forKey: .blockRuleCount) ?? 0
+        packageDir = try c.decodeIfPresent(String.self, forKey: .packageDir) ?? ""
     }
 }
 
@@ -62,17 +65,33 @@ enum ExtensionInstaller {
         if let d = files[prefix + p] ?? files[p] { return d }
         return files.first { normalizePath($0.key).hasSuffix("/" + p) }?.value
     }
+    // 剥 CRX 头返回 zip 部分。CRX3: Cr24+version(3)+headerLen；CRX2: Cr24+version(2)+pubKeyLen+sigLen。
+    static func zipPart(_ data: Data) -> Data {
+        guard data.count > 12, data[0] == 0x43, data[1] == 0x72, data[2] == 0x32, data[3] == 0x34 else { return data }
+        func u32(_ o: Int) -> Int { Int(data[o]) | Int(data[o+1]) << 8 | Int(data[o+2]) << 16 | Int(data[o+3]) << 24 }
+        let version = u32(4)
+        let off: Int
+        if version == 3 { off = 12 + u32(8) }
+        else if version == 2, data.count > 16 { off = 16 + u32(8) + u32(12) }
+        else { return data }
+        guard off > 0, off < data.count else { return data }
+        return data.subdata(in: off..<data.count)
+    }
+    // manifest 键选择：basename 必须是 manifest.json，取路径最浅的（子目录包也认，不误认 foo-manifest.json）
+    static func manifestKey(in files: [String: Data]) -> String? {
+        files.keys.filter { ($0 as NSString).lastPathComponent == "manifest.json" }
+            .sorted { $0.components(separatedBy: "/").count < $1.components(separatedBy: "/").count }
+            .first
+    }
     static func unzip(_ data: Data, wanted: ((String) -> Bool)? = nil) -> [String: Data] {
-        var d = data
-        // CRX3 头：Cr24 + version + headerLen
-        if d.count > 12, d[0] == 0x43, d[1] == 0x72, d[2] == 0x32, d[3] == 0x34 {
-            let headerLen = Int(d[8]) | Int(d[9]) << 8 | Int(d[10]) << 16 | Int(d[11]) << 24
-            let off = 12 + headerLen
-            if off < d.count { d = d.subdata(in: off..<d.count) }
-        }
+        let d = zipPart(data)
         var out: [String: Data] = [:]
-        // 先走中央目录（很多 zip 本地头 compSize=0 用 data descriptor，旧解析直接失败）
-        if let cd = unzipCentral(d, wanted: wanted), !cd.isEmpty { return cd }
+        // 先走中央目录（很多 zip 本地头 compSize=0 用 data descriptor，旧解析直接失败）；
+        // 中央目录没拿到 manifest 时再走本地头补齐，避免过滤/单条失败整包误报无 manifest。
+        if let cd = unzipCentral(d, wanted: wanted), !cd.isEmpty {
+            if wanted == nil || manifestKey(in: cd) != nil || !cd.isEmpty && wanted!("manifest.json") == false { return cd }
+            out = cd
+        }
         var i = 0
         func u16(_ o: Int) -> Int { Int(d[o]) | Int(d[o+1]) << 8 }
         func u32(_ o: Int) -> Int { Int(d[o]) | Int(d[o+1]) << 8 | Int(d[o+2]) << 16 | Int(d[o+3]) << 24 }
@@ -87,7 +106,7 @@ enum ExtensionInstaller {
                   let name = String(data: d.subdata(in: nameStart..<nameStart+nameLen), encoding: .utf8) else { break }
             let dataStart = nameStart + nameLen + extraLen
             guard dataStart + compSize <= d.count else { break }
-            if wanted == nil || wanted!(name) {
+            if (wanted == nil || wanted!(name)), out[name] == nil {
                 let comp = d.subdata(in: dataStart..<dataStart+compSize)
                 if method == 0 { out[name] = comp }
                 else if method == 8, let dec = inflate(comp) { out[name] = dec }
@@ -110,13 +129,28 @@ enum ExtensionInstaller {
         var out: [String: Data] = [:]
         while i + 46 <= d.count, d[i] == 0x50, d[i+1] == 0x4B, d[i+2] == 0x01, d[i+3] == 0x02 {
             let method = u16(i + 10)
-            let compSize = u32(i + 20)
+            var compSize = u32(i + 20)
             let nameLen = u16(i + 28); let extraLen = u16(i + 30); let commentLen = u16(i + 32)
-            let localOff = u32(i + 42)
+            var localOff = u32(i + 42)
+            var uncompSize64 = u32(i + 24)
+            // ZIP64 extra (0x0001)：字段为 0xFFFFFFFF 时真值按 uncomp/comp/localOff 顺序存在 extra 里
+            var ex = i + 46 + nameLen
+            let exEnd = min(ex + extraLen, d.count)
+            while ex + 4 <= exEnd {
+                let tag = u16(ex); let len = u16(ex + 2)
+                if tag == 0x0001 {
+                    var q = ex + 4
+                    func u64() -> Int { defer { q += 8 }
+                        return (0..<8).reduce(0) { $0 | Int(d[q + $1]) << (8 * $1) } }
+                    if uncompSize64 == 0xFFFFFFFF, q + 8 <= exEnd { uncompSize64 = u64() }
+                    if compSize == 0xFFFFFFFF, q + 8 <= exEnd { compSize = u64() }
+                    if localOff == 0xFFFFFFFF, q + 8 <= exEnd { localOff = u64() }
+                }
+                ex += 4 + len
+            }
             guard i + 46 + nameLen <= d.count,
                   let name = String(data: d.subdata(in: i+46..<i+46+nameLen), encoding: .utf8) else { break }
-            let uncompSize = u32(i + 24)
-            if (wanted == nil || wanted!(name)), uncompSize <= 48 * 1024 * 1024,
+            if (wanted == nil || wanted!(name)), uncompSize64 <= 48 * 1024 * 1024,
                localOff + 30 <= d.count, d[localOff] == 0x50, d[localOff+1] == 0x4B {
                 let ln = u16(localOff + 26); let le = u16(localOff + 28)
                 let start = localOff + 30 + ln + le
@@ -131,15 +165,17 @@ enum ExtensionInstaller {
         return out
     }
     static func inflate(_ raw: Data) -> Data? {
-        // raw deflate -> 包一层 zlib 头尾后用 Compression 解
-        var wrapped = Data([0x78, 0x9C]); wrapped.append(raw); wrapped.append(Data([0, 0, 0, 1]))
+        // Apple Compression 的 COMPRESSION_ZLIB 是 raw deflate（无 zlib 头尾），
+        // zip 条目正是 raw deflate，直接解。旧版包 78 9C 头 + 假 adler 尾，
+        // 解码直接失败返回 0，所有 deflate 条目（含 manifest.json）全丢——
+        // 这就是装 AdGuard 报「包里没有 manifest.json」的根因。
         var cap = max(raw.count * 8, 65536)
         while cap <= 64 * 1024 * 1024 {
             var dst = Data(count: cap)
             let n = dst.withUnsafeMutableBytes { dp in
-                wrapped.withUnsafeBytes { sp in
+                raw.withUnsafeBytes { sp in
                     compression_decode_buffer(dp.baseAddress!.assumingMemoryBound(to: UInt8.self), cap,
-                                              sp.baseAddress!.assumingMemoryBound(to: UInt8.self), wrapped.count,
+                                              sp.baseAddress!.assumingMemoryBound(to: UInt8.self), raw.count,
                                               nil, COMPRESSION_ZLIB)
                 }
             }
@@ -149,11 +185,135 @@ enum ExtensionInstaller {
         }
         return nil
     }
+    // 流式解包落盘：逐条解压逐条写文件，不把整包塞内存（AdGuard 解压后 157MB）。
+    // 落盘目录供 iOS 18.4+ WKWebExtension(resourceBaseURL:) 真跑；manifest 在子目录时剥前缀。
+    // 返回目录名（Documents/Extensions/<name>），失败返回空串走兼容层兜底。
+    static func extractPackage(_ data: Data, key: String) -> String {
+        let safeKey = key.filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+        guard !safeKey.isEmpty else { return "" }
+        let head = unzip(data, wanted: { ($0 as NSString).lastPathComponent == "manifest.json" })
+        guard let mk = manifestKey(in: head) else { return "" }
+        let prefix = String(mk.dropLast("manifest.json".count))
+        let fm = FileManager.default
+        let base = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Extensions", isDirectory: true)
+        let dest = base.appendingPathComponent(safeKey, isDirectory: true)
+        let tmp = base.appendingPathComponent(".tmp-" + safeKey, isDirectory: true)
+        try? fm.removeItem(at: tmp)
+        do { try fm.createDirectory(at: tmp, withIntermediateDirectories: true) } catch { return "" }
+        let d = zipPart(data)
+        var wroteManifest = false
+        var total = 0
+        // 复用中央目录逐条取（wanted 全取会全量进内存，这里按条目名单逐个解）
+        let names = centralNames(d)
+        guard !names.isEmpty else { try? fm.removeItem(at: tmp); return "" }
+        for name in names {
+            guard name.hasPrefix(prefix) else { continue }
+            let rel = String(name.dropFirst(prefix.count))
+            if rel.isEmpty || rel.hasSuffix("/") { continue }
+            // 防路径穿越
+            if rel.contains("..") || rel.hasPrefix("/") { continue }
+            let files = unzip(data, wanted: { $0 == name })
+            guard let content = files[name] else { continue }
+            total += content.count
+            if total > 640 * 1024 * 1024 { try? fm.removeItem(at: tmp); return "" }
+            let out = tmp.appendingPathComponent(rel)
+            do {
+                try fm.createDirectory(at: out.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try content.write(to: out, options: .atomic)
+            } catch { try? fm.removeItem(at: tmp); return "" }
+            if rel == "manifest.json" { wroteManifest = true }
+        }
+        guard wroteManifest else { try? fm.removeItem(at: tmp); return "" }
+        patchForWebKit(dir: tmp)
+        try? fm.removeItem(at: dest)
+        do { try fm.moveItem(at: tmp, to: dest) } catch { try? fm.removeItem(at: tmp); return "" }
+        return safeKey
+    }
+    static func centralNames(_ d: Data) -> [String] {
+        func u16(_ o: Int) -> Int { Int(d[o]) | Int(d[o+1]) << 8 }
+        func u32(_ o: Int) -> Int { Int(d[o]) | Int(d[o+1]) << 8 | Int(d[o+2]) << 16 | Int(d[o+3]) << 24 }
+        var eocd = -1; var j = d.count - 22
+        while j >= 0 {
+            if d[j] == 0x50, d[j+1] == 0x4B, d[j+2] == 0x05, d[j+3] == 0x06 { eocd = j; break }
+            j -= 1
+        }
+        guard eocd >= 0 else { return [] }
+        var i = u32(eocd + 16); var names: [String] = []
+        while i + 46 <= d.count, d[i] == 0x50, d[i+1] == 0x4B, d[i+2] == 0x01, d[i+3] == 0x02 {
+            let nameLen = u16(i + 28); let extraLen = u16(i + 30); let commentLen = u16(i + 32)
+            guard i + 46 + nameLen <= d.count,
+                  let name = String(data: d.subdata(in: i+46..<i+46+nameLen), encoding: .utf8) else { break }
+            names.append(name)
+            i += 46 + nameLen + extraLen + commentLen
+        }
+        return names
+    }
+    static func packageURL(_ dirName: String) -> URL? {
+        guard !dirName.isEmpty else { return nil }
+        let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Extensions", isDirectory: true)
+            .appendingPathComponent(dirName, isDirectory: true)
+        return FileManager.default.fileExists(atPath: url.appendingPathComponent("manifest.json").path) ? url : nil
+    }
+    static func removePackage(_ dirName: String) {
+        guard !dirName.isEmpty else { return }
+        let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Extensions", isDirectory: true).appendingPathComponent(dirName)
+        try? FileManager.default.removeItem(at: url)
+    }
+    // WebKit 缺失 API 垫片（参考 athasdev/browser 的做法）：background/content script 前先跑垫片，
+    // 缺失的 chrome.* 命名空间给无害替身，避免扩展启动时碰到 undefined 直接停。
+    static let compatScriptName = "__orange_compat.js"
+    static let compatScript = #"""
+    (()=>{const ns=[globalThis.chrome,globalThis.browser].filter(Boolean);if(!ns.length)return;
+    const ev=()=>{const s=new Set();return{addListener:f=>s.add(f),removeListener:f=>s.delete(f),hasListener:f=>s.has(f),hasListeners:()=>s.size>0}};
+    const ans=(v,cb)=>{if(typeof cb==="function"){setTimeout(()=>cb(v));return undefined}return Promise.resolve(v)};
+    const last=a=>a.length&&typeof a[a.length-1]==="function"?a[a.length-1]:undefined;
+    const def=(n,v)=>{for(const x of ns){if(x[n]!==undefined)continue;try{Object.defineProperty(x,n,{value:v,configurable:true,enumerable:true})}catch(e){}}};
+    let nid=0;
+    def("notifications",{create:(...a)=>ans(typeof a[0]==="string"?a[0]:"n"+(++nid),last(a)),update:(...a)=>ans(false,last(a)),clear:(...a)=>ans(false,last(a)),getAll:(...a)=>ans({},last(a)),getPermissionLevel:(...a)=>ans("denied",last(a)),onClicked:ev(),onClosed:ev(),onButtonClicked:ev(),onShowSettings:ev(),onPermissionLevelChanged:ev()});
+    def("idle",{queryState:(...a)=>ans("active",last(a)),setDetectionInterval:()=>{},getAutoLockDelay:(...a)=>ans(0,last(a)),onStateChanged:ev()});
+    def("offscreen",{createDocument:(...a)=>ans(undefined,last(a)),closeDocument:(...a)=>ans(undefined,last(a)),hasDocument:(...a)=>ans(false,last(a)),Reason:{}});})();
+    """#
+    static func patchForWebKit(dir: URL) {
+        let fm = FileManager.default
+        let manifestURL = dir.appendingPathComponent("manifest.json")
+        guard let data = fm.contents(atPath: manifestURL.path),
+              var m = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
+        try? Data(compatScript.utf8).write(to: dir.appendingPathComponent(compatScriptName), options: .atomic)
+        var changed = false
+        if var bg = m["background"] as? [String: Any] {
+            if let worker = bg["service_worker"] as? String, worker != "__orange_background.js" {
+                let isModule = bg["type"] as? String == "module"
+                let path = "/" + normalizePath(worker)
+                let wrapper = isModule ? "import \"/\(compatScriptName)\";\nimport \"\(path)\";\n"
+                                       : "importScripts(\"/\(compatScriptName)\", \"\(path)\");\n"
+                try? Data(wrapper.utf8).write(to: dir.appendingPathComponent("__orange_background.js"), options: .atomic)
+                bg["service_worker"] = "__orange_background.js"; changed = true
+            }
+            if let scripts = bg["scripts"] as? [String], scripts.first != compatScriptName {
+                bg["scripts"] = [compatScriptName] + scripts; changed = true
+            }
+            m["background"] = bg
+        }
+        if var cs = m["content_scripts"] as? [[String: Any]] {
+            for i in cs.indices {
+                guard var js = cs[i]["js"] as? [String], js.first != compatScriptName,
+                      cs[i]["world"] as? String != "MAIN" else { continue }
+                js.insert(compatScriptName, at: 0); cs[i]["js"] = js; changed = true
+            }
+            m["content_scripts"] = cs
+        }
+        if changed, let out = try? JSONSerialization.data(withJSONObject: m, options: [.prettyPrinted, .withoutEscapingSlashes]) {
+            try? out.write(to: manifestURL, options: .atomic)
+        }
+    }
     // 两遍解压：大包（AdGuard 33MB/ABP 84MB，解压后 149/356MB）全量解压会爆内存闪退。
     // 先只取 manifest+语言包，算出真正需要的文件（脚本/popup/DNR 规则），再只解压这些。
     static func parsePackage(_ data: Data, extID: String = "") -> BrowserExtension? {
-        let head = unzip(data, wanted: { $0.hasSuffix("manifest.json") || $0.contains("_locales/") })
-        guard let mk = head.keys.first(where: { $0.hasSuffix("manifest.json") }),
+        let head = unzip(data, wanted: { ($0 as NSString).lastPathComponent == "manifest.json" || $0.contains("_locales/") })
+        guard let mk = manifestKey(in: head),
               let md = head[mk],
               let m = try? JSONSerialization.jsonObject(with: md) as? [String: Any] else { return nil }
         let prefix = String(mk.dropLast("manifest.json".count))
@@ -180,7 +340,7 @@ enum ExtensionInstaller {
         }
         var files = unzip(data, wanted: { name in
             let n = normalizePath(name)
-            if n.hasSuffix("manifest.json") || n.contains("_locales/") { return true }
+            if (n as NSString).lastPathComponent == "manifest.json" || n.contains("_locales/") { return true }
             if need.contains(n) || need.contains(where: { n.hasSuffix("/" + $0) }) { return true }
             // popup 引用的 js/css/html（同目录小文件）
             if !popDir.isEmpty, n.hasPrefix(popDir + "/"),
@@ -192,8 +352,7 @@ enum ExtensionInstaller {
         return parse(files, extID: extID)
     }
     static func parse(_ files: [String: Data], extID: String = "") -> BrowserExtension? {
-        let manifestKey = files.keys.first { $0.hasSuffix("manifest.json") }
-        guard let mk = manifestKey, let md = files[mk],
+        guard let mk = manifestKey(in: files), let md = files[mk],
               let m = try? JSONSerialization.jsonObject(with: md) as? [String: Any] else { return nil }
         let prefix = String(mk.dropLast("manifest.json".count))
         func msg(_ v: String?) -> String {
@@ -620,7 +779,8 @@ struct ExtensionsSheet: View {
                             Image(systemName: ext.icon).foregroundColor(Theme.accent)
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(ext.name).lineLimit(1)
-                                Text(ext.blockRuleCount > 0 ? "网络拦截规则 \(ext.blockRuleCount) 条 · v\(ext.version)" : (ext.desc.isEmpty ? "v\(ext.version)" : ext.desc))
+                                Text(store.nativeExtKeys.contains(ext.packageDir) ? "系统框架真跑 · v\(ext.version)"
+                                     : (ext.blockRuleCount > 0 ? "网络拦截规则 \(ext.blockRuleCount) 条 · v\(ext.version)" : (ext.desc.isEmpty ? "v\(ext.version)" : ext.desc)))
                                     .font(.caption).foregroundColor(.secondary).lineLimit(1)
                             }
                             Spacer()
@@ -667,13 +827,17 @@ struct ExtensionsSheet: View {
     func install(data: Data, extID: String) {
         message = "解析中…"
         Task { @MainActor in
-            let ext = await Task.detached(priority: .userInitiated) {
+            var ext = await Task.detached(priority: .userInitiated) {
                 ExtensionInstaller.parsePackage(data, extID: extID)
             }.value
-            guard let ext else { message = "解析失败：包里没有 manifest.json"; return }
-            store.data.extensions.removeAll { $0.name == ext.name }
-            store.data.extensions.append(ext); store.refreshInjections()
-            message = "已安装：\(ext.name)，已自动刷新当前页"
+            guard ext != nil else { message = "解析失败：包里没有 manifest.json"; return }
+            let key = extID.isEmpty ? ext!.id.uuidString : extID
+            ext!.packageDir = await Task.detached(priority: .userInitiated) {
+                ExtensionInstaller.extractPackage(data, key: key)
+            }.value
+            store.data.extensions.removeAll { $0.name == ext!.name }
+            store.data.extensions.append(ext!); store.refreshInjections()
+            message = "已安装：\(ext!.name)，已自动刷新当前页"
         }
     }
     func installFromStore(_ input: String) async {
@@ -789,14 +953,24 @@ extension Store {
             extInstallMessage = "\(lastErr)，点按钮重试"; return
         }
         extInstallMessage = "解析扩展包并翻译拦截规则…"
-        let ext = await Task.detached(priority: .userInitiated) {
+        var ext = await Task.detached(priority: .userInitiated) {
             ExtensionInstaller.parsePackage(crxData, extID: id)
         }.value
-        guard let ext else { extInstallMessage = "解析失败：包里没有 manifest.json，点按钮重试"; return }
-        self.data.extensions.removeAll { $0.name == ext.name || (!$0.extID.isEmpty && $0.extID == id) }
-        self.data.extensions.append(ext)
+        guard ext != nil else { extInstallMessage = "解析失败：包里没有 manifest.json，点按钮重试"; return }
+        extInstallMessage = "解包扩展文件…"
+        ext!.packageDir = await Task.detached(priority: .userInitiated) {
+            ExtensionInstaller.extractPackage(crxData, key: id)
+        }.value
+        self.data.extensions.removeAll { $0.name == ext!.name || (!$0.extID.isEmpty && $0.extID == id) }
+        self.data.extensions.append(ext!)
         saveNow()
         refreshInjections()
-        extInstallMessage = ext.blockRuleCount > 0 ? "已安装：\(ext.name)，拦截规则 \(ext.blockRuleCount) 条" : "已安装：\(ext.name)"
+        // 等系统框架加载结果（最多约 3 秒），再报真跑还是兼容层
+        for _ in 0..<30 where !ext!.packageDir.isEmpty && !nativeExtKeys.contains(ext!.packageDir) {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        let native = nativeExtKeys.contains(ext!.packageDir)
+        extInstallMessage = "已安装：\(ext!.name)" + (native ? "（系统扩展框架真跑）"
+            : (ext!.blockRuleCount > 0 ? "，拦截规则 \(ext!.blockRuleCount) 条" : ""))
     }
 }
