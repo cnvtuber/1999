@@ -15,19 +15,65 @@ final class OrangeWebExtensionHost: NSObject, WKWebExtensionControllerDelegate {
     weak var store: Store?
     private var contexts: [String: WKWebExtensionContext] = [:]
     private var tabAdapters: [UUID: OrangeExtTab] = [:]
-    private lazy var windowAdapter = OrangeExtWindow(host: self)
+    lazy var windowAdapter = OrangeExtWindow(host: self)
+    private var windowOpened = false
+    private var openedTabIDs: Set<UUID> = []
+    private var errorObserver: NSObjectProtocol?
     private(set) var loadErrors: [String: String] = [:]
     private var loadingKeys: Set<String> = []
 
     override init() {
         let configuration = WKWebExtensionController.Configuration(
             identifier: UUID(uuidString: "0A11CE00-0000-4000-8000-000000000001")!)
+        // 与标签 WebView 同一个默认 dataStore（athasdev/browser 同样显式对齐），
+        // 不对齐时扩展的 storage/cookie 与页面不在同一存储，background 像没启动。
+        configuration.defaultWebsiteDataStore = .default()
         let wvConfig = configuration.webViewConfiguration ?? WKWebViewConfiguration()
         wvConfig.applicationNameForUserAgent = "Chrome/131.0.0.0 Safari/605.1.15"
         configuration.webViewConfiguration = wvConfig
         controller = WKWebExtensionController(configuration: configuration)
         super.init()
         controller.delegate = self
+        // background/content script 运行错误明示到扩展列表，不再静默没效果
+        errorObserver = NotificationCenter.default.addObserver(
+            forName: WKWebExtensionContext.errorsDidUpdateNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let ctx = note.object as? WKWebExtensionContext else { return }
+            Task { @MainActor in
+                guard let self, let key = self.contexts.first(where: { $0.value === ctx })?.key else { return }
+                let errs = ctx.errors.map(\.localizedDescription)
+                if errs.isEmpty { self.loadErrors[key] = nil }
+                else { self.loadErrors[key] = errs.joined(separator: "；") }
+                self.store?.nativeLoadErrors = self.loadErrors
+            }
+        }
+    }
+    // 必须通知 controller 窗口已打开/聚焦并逐个报标签（athasdev/browser didOpenWindow 同款）；
+    // 旧版从没报过窗口，controller 以为没有窗口，tabs.query/windows.getCurrent 挂起，
+    // background 不启动、popup 空白、content script 不注入。
+    func ensureWindow() {
+        guard let store else { return }
+        if !windowOpened {
+            windowOpened = true
+            controller.didOpenWindow(windowAdapter)
+        }
+        for tab in store.data.tabs where !tab.isPrivate && !openedTabIDs.contains(tab.id) {
+            openedTabIDs.insert(tab.id)
+            controller.didOpenTab(tabAdapter(for: tab.id))
+        }
+        if let tab = store.activeTab, !tab.isPrivate {
+            controller.didActivateTab(tabAdapter(for: tab.id))
+        }
+        controller.didFocusWindow(windowAdapter)
+    }
+    // 真弹窗：走 context.performAction 让 WebKit 启动 background 并呈现 popupWebView，
+    // 旧版自己 loadFileURL 打开 popup HTML，扩展 API 全是死的，打开即空白。
+    func performAction(packageDir: String) -> Bool {
+        guard let ctx = contexts[packageDir] else { return false }
+        ensureWindow()
+        let tab = store?.activeTab.flatMap { $0.isPrivate ? nil : tabAdapter(for: $0.id) }
+        ctx.performAction(for: tab)
+        return true
     }
 
     var loadedKeys: Set<String> { Set(contexts.keys) }
@@ -42,6 +88,7 @@ final class OrangeWebExtensionHost: NSObject, WKWebExtensionControllerDelegate {
     // 与 Store.data.extensions 对齐：已启用且有落盘包的加载，其余卸载。
     func sync() {
         guard let store else { return }
+        ensureWindow()
         let wanted = store.data.extensions.filter {
             $0.enabled && ExtensionInstaller.packageURL($0.packageDir) != nil
         }
@@ -83,6 +130,7 @@ for pattern in webExtension.allRequestedMatchPatterns {
             for pattern in webExtension.optionalPermissionMatchPatterns {
                 context.setPermissionStatus(.grantedExplicitly, for: pattern)
             }
+            ensureWindow()
             try controller.load(context)
 contexts[ext.packageDir] = context
             loadErrors[ext.packageDir] = nil
@@ -101,7 +149,10 @@ contexts[ext.packageDir] = context
     func didOpenTab(_ tabID: UUID) {
         guard let store, let tab = store.data.tabs.first(where: { $0.id == tabID }),
               !tab.isPrivate else { return }
-        controller.didOpenTab(tabAdapter(for: tabID))
+        ensureWindow()
+        if openedTabIDs.insert(tabID).inserted {
+            controller.didOpenTab(tabAdapter(for: tabID))
+        }
     }
     func didActivateTab(_ tabID: UUID) {
         guard let store, let tab = store.data.tabs.first(where: { $0.id == tabID }),
@@ -109,6 +160,7 @@ contexts[ext.packageDir] = context
         controller.didActivateTab(tabAdapter(for: tabID))
     }
     func didCloseTab(_ tabID: UUID) {
+        openedTabIDs.remove(tabID)
         if let a = tabAdapters.removeValue(forKey: tabID) { controller.didCloseTab(a) }
     }
     func didChangeTab(_ tabID: UUID) {
@@ -181,6 +233,8 @@ guard let popup = action.popupWebView else {
         }
         let vc = UIViewController()
         vc.preferredContentSize = CGSize(width: 390, height: 560)
+        // 先给 popupWebView 非零尺寸再呈现，尺寸为零时扩展页面不布局、打开空白
+        popup.frame = CGRect(x: 0, y: 0, width: 390, height: 560)
         vc.view.backgroundColor = .systemBackground
         popup.translatesAutoresizingMaskIntoConstraints = false
         vc.view.addSubview(popup)
@@ -214,7 +268,8 @@ final class OrangeExtTab: NSObject, WKWebExtensionTab {
     private var tab: TabState? { store?.data.tabs.first { $0.id == tabID } }
 
     func window(for context: WKWebExtensionContext) -> (any WKWebExtensionWindow)? {
-        host.map { OrangeExtWindow(host: $0) }
+        // 必须返回同一个 window 适配器实例，每次新建会让 windows.getCurrent/tabs.query 对不上
+        host?.windowAdapter
     }
     func indexInWindow(for context: WKWebExtensionContext) -> Int {
         store?.data.tabs.firstIndex { $0.id == tabID } ?? NSNotFound

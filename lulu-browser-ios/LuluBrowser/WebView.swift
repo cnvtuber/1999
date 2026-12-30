@@ -116,6 +116,9 @@ final class TabCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
                     store.recordHistory(title: wv.title ?? "", url: u)
                 } else { store.save() }
             }
+            if #available(iOS 18.4, *), let host = store.webExtHost as? OrangeWebExtensionHost {
+                host.didChangeTab(tabID)
+            }
             guard isActive else { return }
             store.canBack = wv.canGoBack; store.canForward = wv.canGoForward
             store.isLoading = wv.isLoading; store.pageTitle = wv.title ?? ""

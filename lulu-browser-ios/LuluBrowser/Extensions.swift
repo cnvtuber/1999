@@ -721,6 +721,9 @@ let cats = ["全部", "工具", "外观", "阅读"]
     func extStatus(_ ext: BrowserExtension) -> String {
         if !ext.enabled { return "已关闭 · v\(ext.version)" }
         if store.nativeExtKeys.contains(ext.packageDir) && !ext.packageDir.isEmpty {
+            if let err = store.nativeLoadErrors[ext.packageDir], !err.isEmpty {
+                return "系统框架已加载但运行报错：\(err)"
+            }
             return "系统框架真跑 · v\(ext.version)"
         }
         if let err = store.nativeLoadErrors[ext.packageDir], !err.isEmpty {
@@ -817,7 +820,10 @@ Text(extStatus(ext)).font(.caption).foregroundColor(.secondary).lineLimit(2)
                             }
                             Spacer()
 if !ext.popupHTML.isEmpty || ExtensionInstaller.packageURL(ext.packageDir) != nil {
-                                Button("打开") { popupExt = ext }.font(.caption)
+                                Button("打开") {
+                                    // 系统框架真跑的走 performAction 真弹窗；没真跑才用兼容层弹窗
+                                    if !store.performNativeExtensionAction(ext) { popupExt = ext }
+                                }.font(.caption)
                             }
                             Toggle("", isOn: Binding(
                                 get: { store.data.extensions.first(where: { $0.id == ext.id })?.enabled ?? false },

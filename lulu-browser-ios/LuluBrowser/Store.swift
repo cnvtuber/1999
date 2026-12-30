@@ -96,6 +96,12 @@ enum SearchEngine: String, CaseIterable, Identifiable {
         }
     }
     func nativeHost() -> AnyObject? { syncNativeExtensions(); return webExtHost }
+    // 已系统框架真跑的扩展：走 performAction 真弹窗，返回 false 时界面走兼容层弹窗兜底
+    func performNativeExtensionAction(_ ext: BrowserExtension) -> Bool {
+        guard #available(iOS 18.4, *), nativeExtKeys.contains(ext.packageDir),
+              let host = nativeHost() as? OrangeWebExtensionHost else { return false }
+        return host.performAction(packageDir: ext.packageDir)
+    }
     var injectionRevision = 0
     private var saveWork: DispatchWorkItem?
     private var rulesTask: Task<Void, Never>?
@@ -320,10 +326,11 @@ address = displayAddress
     // 避免绑定数组在删除瞬间访问已移除元素闪退。
     func deleteExtensions(ids: Set<UUID>) {
         guard !ids.isEmpty else { return }
-        for ext in data.extensions where ids.contains(ext.id) {
-            ExtensionInstaller.removePackage(ext.packageDir)
-        }
+        let dirs = data.extensions.filter { ids.contains($0.id) }.map(\.packageDir)
         data.extensions.removeAll { ids.contains($0.id) }
+        // 先同步卸载 context 再删落盘包，旧版先删文件 controller 还握着已删包
+        syncNativeExtensions()
+        for dir in dirs { ExtensionInstaller.removePackage(dir) }
         saveNow()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
             self?.refreshInjections()
