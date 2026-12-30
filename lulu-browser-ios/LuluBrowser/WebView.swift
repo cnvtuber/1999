@@ -146,7 +146,7 @@ final class TabCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
                     items.append(UIAction(title: "谷歌搜图", image: UIImage(systemName: "camera.viewfinder")) { _ in
                         let enc = img.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? img
                         Task { @MainActor in
-                            store.newTab("https://lens.google.com/uploadbyurl?url=\(enc)", isPrivate: priv)
+                            store.newTab("https://www.google.com/searchbyimage?image_url=\(enc)", isPrivate: priv)
                         }
                     })
                     items.append(UIAction(title: "复制图片地址", image: UIImage(systemName: "photo")) { _ in
