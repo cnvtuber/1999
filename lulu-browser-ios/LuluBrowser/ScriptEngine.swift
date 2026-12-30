@@ -69,10 +69,6 @@ enum ScriptEngine {
                                           injectionTime: ext.runAt.contains("start") ? .atDocumentStart : .atDocumentEnd,
                                           forMainFrameOnly: false))
         }
-        if isStorePage {
-            add(WKUserScript(source: ExtensionInstaller.storePageJS,
-                             injectionTime: .atDocumentEnd, forMainFrameOnly: true))
-        }
         cacheKey = key; cacheScripts = built
     }
 }

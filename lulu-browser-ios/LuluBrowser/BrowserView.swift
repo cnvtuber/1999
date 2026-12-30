@@ -68,17 +68,19 @@ struct BrowserView: View {
         var id: Int { hashValue } }
     var body: some View {
         VStack(spacing: 0) {
-            addressBar
-            if store.isLoading || (store.progress > 0 && store.progress < 1) {
-                ProgressView(value: max(store.progress, 0.05)).progressViewStyle(.linear).tint(Theme.accent)
-                    .frame(height: 2)
-            } else { Divider() }
+            // 起始页只留页内搜索框，不再与顶部地址栏重复
+            if !store.isNewTabPage {
+                addressBar
+                if store.isLoading || (store.progress > 0 && store.progress < 1) {
+                    ProgressView(value: max(store.progress, 0.05)).progressViewStyle(.linear).tint(Theme.accent)
+                        .frame(height: 2)
+                } else { Divider() }
+            }
             ZStack(alignment: .top) {
+                // 常驻标签 WebView 层：切换只显示隐藏
+                TabWebViews(store: store)
                 if store.isNewTabPage {
                     NewTabPage(onOpen: { store.navigate($0) }, openSheet: { sheet = $0 }).environmentObject(store)
-                } else {
-                    WebView(store: store)
-                        .id("\(store.activeTab?.id.uuidString ?? "")-\(store.isPrivate)")
                 }
                 if editing {
                     let sug = store.suggestions(store.address)
@@ -99,6 +101,8 @@ struct BrowserView: View {
                                 .background(Theme.accent).clipShape(Capsule())
                                 .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
                         }
+                        .disabled(store.extInstalling)
+                        .opacity(store.extInstalling ? 0.75 : 1)
                         .padding(.bottom, 14)
                     }
                 }
@@ -279,15 +283,15 @@ struct NewTabPage: View {
     let cols = Array(repeating: GridItem(.flexible(), spacing: 14), count: 4)
     var body: some View {
         ScrollView {
-            VStack(spacing: 22) {
-                Spacer(minLength: 30)
+            VStack(spacing: 18) {
+                Spacer(minLength: 14)
                 Image("OrangeLogo").resizable().scaledToFit()
-                    .frame(width: 96, height: 96)
-                    .clipShape(RoundedRectangle(cornerRadius: 26))
+                    .frame(width: 64, height: 64)
+                    .clipShape(RoundedRectangle(cornerRadius: 18))
                     .shadow(color: Theme.accent.opacity(0.25), radius: 10, y: 4)
-                Text("橘子浏览器").font(.system(size: 27, weight: .bold)).foregroundColor(.primary)
+                Text("橘子浏览器").font(.system(size: 22, weight: .bold)).foregroundColor(.primary)
                 HStack(spacing: 9) {
-                    Image(systemName: "plus").foregroundColor(.secondary)
+                    Image(systemName: "magnifyingglass").foregroundColor(.secondary)
                     TextField("搜索或输入网址", text: $query)
                         .foregroundColor(.primary).tint(Theme.accent)
                         .autocapitalization(.none).disableAutocorrection(true).keyboardType(.webSearch)
@@ -295,7 +299,7 @@ struct NewTabPage: View {
                     Image(systemName: "mic.fill").foregroundColor(.secondary)
                     Image(systemName: "camera.fill").foregroundColor(.secondary)
                 }
-                .padding(.horizontal, 17).frame(height: 54)
+                .padding(.horizontal, 17).frame(height: 50)
                 .background(Theme.card).clipShape(Capsule())
                 .overlay(Capsule().stroke(Color(.separator).opacity(0.45), lineWidth: 1))
                 .shadow(color: .black.opacity(0.07), radius: 8, y: 3)
@@ -307,7 +311,17 @@ struct NewTabPage: View {
                                  style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
                 }
                 // 常用网站
-                LazyVGrid(columns: cols, spacing: 18) {
+                if store.data.shortcuts.isEmpty {
+                    Button { showAdd = true } label: {
+                        Label("添加常用网站", systemImage: "plus")
+                            .font(.subheadline).foregroundColor(Theme.accent)
+                            .frame(maxWidth: .infinity).frame(height: 46)
+                            .background(Theme.card).clipShape(RoundedRectangle(cornerRadius: 14))
+                            .overlay(RoundedRectangle(cornerRadius: 14)
+                                .stroke(Theme.accent.opacity(0.45), style: StrokeStyle(lineWidth: 1, dash: [5, 4])))
+                    }.buttonStyle(.plain)
+                } else {
+                LazyVGrid(columns: cols, spacing: 16) {
                     ForEach(store.data.shortcuts) { s in
                         Button { onOpen(s.url) } label: {
                             VStack(spacing: 7) {
@@ -338,15 +352,16 @@ struct NewTabPage: View {
                         }.frame(width: 68).contentShape(Rectangle())
                     }.buttonStyle(.plain)
                 }
+                }
                 // 快捷卡片
-                HStack(spacing: 14) {
+                HStack(spacing: 10) {
                     card("star.fill", "书签") { openSheet(.bookmarks) }
                     card("clock.arrow.circlepath", "历史记录") { openSheet(.history) }
                     card("eyeglasses", "无痕") { store.newTab(isPrivate: true) }
                     card("arrow.down.circle.fill", "下载") { openSheet(.downloads) }
                 }
                 if !store.data.history.isEmpty && !store.isPrivate {
-                    VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 8) {
                         Text("最近访问").font(.headline)
                         ForEach(Array(store.data.history.prefix(5))) { h in
                             Button { onOpen(h.url) } label: {
@@ -367,7 +382,7 @@ struct NewTabPage: View {
                 }
                 Spacer()
             }
-            .padding(.horizontal, 22)
+            .padding(.horizontal, 20)
         }
         .background(Theme.warm)
         .alert("添加快捷方式", isPresented: $showAdd) {
@@ -391,7 +406,7 @@ struct NewTabPage: View {
                 Text(title).font(.caption).foregroundColor(.primary).lineLimit(1)
                     .frame(height: 16)
             }
-            .frame(width: 76, height: 72).contentShape(RoundedRectangle(cornerRadius: 17))
+            .frame(maxWidth: .infinity).frame(height: 68).contentShape(RoundedRectangle(cornerRadius: 17))
             .background(Theme.card)
             .clipShape(RoundedRectangle(cornerRadius: 17))
             .shadow(color: .black.opacity(0.05), radius: 4, y: 2)

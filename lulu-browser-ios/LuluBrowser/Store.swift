@@ -66,12 +66,39 @@ enum SearchEngine: String, CaseIterable, Identifiable {
     }
     @Published var translateStatus = ""
     @Published var extInstallMessage = ""
+    @Published var extInstalling = false
     var injectionRevision = 0
     private var saveWork: DispatchWorkItem?
     private var rulesTask: Task<Void, Never>?
     private var rulesGeneration = 0
     private var lastSnapshotAt: [String: Date] = [:]
-    weak var webView: WKWebView?
+    // 每标签一个常驻 WKWebView，切换不销毁不重载
+    var tabWebViews: [UUID: WKWebView] = [:]
+    var tabCoordinators: [UUID: TabCoordinator] = [:]
+    var webView: WKWebView? { activeTab.flatMap { tabWebViews[$0.id] } }
+    @MainActor func webViewForActiveTab() -> WKWebView? {
+        guard let tab = activeTab else { return nil }
+        if let wv = tabWebViews[tab.id] { return wv }
+        let cfg = WKWebViewConfiguration()
+        cfg.allowsInlineMediaPlayback = true
+        cfg.mediaTypesRequiringUserActionForPlayback = []
+        if tab.isPrivate { cfg.websiteDataStore = .nonPersistent() }
+        let handler = GMHandler(); handler.store = self
+        cfg.userContentController.add(handler, name: "gm")
+        let wv = WKWebView(frame: .zero, configuration: cfg)
+        let coord = TabCoordinator(store: self, tabID: tab.id)
+        wv.navigationDelegate = coord; wv.uiDelegate = coord
+        wv.allowsBackForwardNavigationGestures = true
+        wv.scrollView.backgroundColor = .systemBackground
+        let refresh = UIRefreshControl()
+        refresh.addTarget(coord, action: #selector(TabCoordinator.pullRefresh(_:)), for: .valueChanged)
+        wv.scrollView.refreshControl = refresh
+        coord.observe(wv)
+        tabWebViews[tab.id] = wv; tabCoordinators[tab.id] = coord
+        applyUA(); refreshContentRules()
+        objectWillChange.send()
+        return wv
+    }
     // 已编译的扩展网络拦截规则（WKContentRuleList），key=扩展 id
     var compiledRuleLists: [String: WKContentRuleList] = [:]
     // 把已启用扩展的 DNR 翻译规则编译并挂到 WebView；开关/删除后重挂。
@@ -96,10 +123,12 @@ enum SearchEngine: String, CaseIterable, Identifiable {
                     compiledRuleLists[key] = list; lists.append(list)
                 }
             }
-            guard gen == rulesGeneration,
-                  let cc = webView?.configuration.userContentController else { return }
-            cc.removeAllContentRuleLists()
-            for l in lists { cc.add(l) }
+            guard gen == rulesGeneration else { return }
+            for wv in tabWebViews.values {
+                let cc = wv.configuration.userContentController
+                cc.removeAllContentRuleLists()
+                for l in lists { cc.add(l) }
+            }
         }
     }
     static func compileRules(identifier: String, json: String) async -> WKContentRuleList? {
@@ -189,9 +218,8 @@ enum SearchEngine: String, CaseIterable, Identifiable {
         injectionRevision += 1
         save()
         refreshContentRules()
-        guard let wv = webView else { return }
-        ScriptEngine.installAll(into: wv, store: self)
-        if let u = wv.url, u.scheme == "http" || u.scheme == "https" { wv.reload() }
+        for wv in tabWebViews.values { ScriptEngine.installAll(into: wv, store: self) }
+        if let wv = webView, let u = wv.url, u.scheme == "http" || u.scheme == "https" { wv.reload() }
     }
     // 删除扩展/脚本：按 id 删并延后重注入，等 List 删除动画结束，
     // 避免绑定数组在删除瞬间访问已移除元素闪退。
@@ -212,7 +240,7 @@ enum SearchEngine: String, CaseIterable, Identifiable {
         }
     }
     func load(_ url: URL) {
-        guard let wv = webView else { return }
+        guard let wv = webViewForActiveTab() else { return }
         ScriptEngine.install(into: wv, url: url, store: self)
         wv.load(URLRequest(url: url))
     }
@@ -242,12 +270,23 @@ enum SearchEngine: String, CaseIterable, Identifiable {
         guard data.tabs.indices.contains(i) else { return }
         data.activeTab = i; save()
         address = displayAddress; pageTitle = activeTab?.title ?? ""; faviconURL = nil; videos = []
-        if let u = activeURL { load(u) }
+        // 常驻：已有 WebView 直接显示不重载；没有才创建并加载
+        if let wv = webView {
+            canBack = wv.canGoBack; canForward = wv.canGoForward; isLoading = wv.isLoading
+            progress = wv.estimatedProgress
+            if let host = wv.url?.host { faviconURL = "https://\(host)/favicon.ico" }
+        } else if let u = activeURL { load(u) }
     }
     func closeTab(_ i: Int) {
         guard data.tabs.indices.contains(i) else { return }
         let wasActive = i == data.activeTab
-        snapshots.removeValue(forKey: data.tabs[i].id.uuidString)
+        let closedID = data.tabs[i].id
+        snapshots.removeValue(forKey: closedID.uuidString)
+        if let wv = tabWebViews.removeValue(forKey: closedID) {
+            wv.stopLoading(); wv.removeFromSuperview()
+            wv.configuration.userContentController.removeScriptMessageHandler(forName: "gm")
+        }
+        tabCoordinators.removeValue(forKey: closedID)
         data.tabs.remove(at: i)
         if data.tabs.isEmpty { data.tabs = [TabState()]; data.activeTab = 0 }
         else if i < data.activeTab { data.activeTab -= 1 }
@@ -255,7 +294,7 @@ enum SearchEngine: String, CaseIterable, Identifiable {
         save(); address = displayAddress
         if wasActive {
             pageTitle = activeTab?.title ?? ""; faviconURL = nil; videos = []
-            if let u = activeURL { load(u) } else { webView?.load(URLRequest(url: URL(string: "about:blank")!)) }
+            if webView == nil, let u = activeURL { load(u) }
         }
     }
     func toggleBookmark() {
@@ -286,9 +325,9 @@ enum SearchEngine: String, CaseIterable, Identifiable {
         return Array(out.prefix(6)).map { (title: $0.0, url: $0.1, icon: $0.2) }
     }
     func applyUA() {
-        webView?.customUserAgent = desktopMode
+        for wv in tabWebViews.values { wv.customUserAgent = desktopMode
             ? "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
-            : nil
+            : nil }
     }
     func applyFont() {
         let pct = Int(fontScale * 100)

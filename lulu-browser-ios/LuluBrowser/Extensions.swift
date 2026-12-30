@@ -116,17 +116,21 @@ enum ExtensionInstaller {
     static func inflate(_ raw: Data) -> Data? {
         // raw deflate -> 包一层 zlib 头尾后用 Compression 解
         var wrapped = Data([0x78, 0x9C]); wrapped.append(raw); wrapped.append(Data([0, 0, 0, 1]))
-        let cap = max(raw.count * 8, 65536)
-        var dst = Data(count: cap)
-        let n = dst.withUnsafeMutableBytes { dp in
-            wrapped.withUnsafeBytes { sp in
-                compression_decode_buffer(dp.baseAddress!.assumingMemoryBound(to: UInt8.self), cap,
-                                          sp.baseAddress!.assumingMemoryBound(to: UInt8.self), wrapped.count,
-                                          nil, COMPRESSION_ZLIB)
+        var cap = max(raw.count * 8, 65536)
+        while cap <= 64 * 1024 * 1024 {
+            var dst = Data(count: cap)
+            let n = dst.withUnsafeMutableBytes { dp in
+                wrapped.withUnsafeBytes { sp in
+                    compression_decode_buffer(dp.baseAddress!.assumingMemoryBound(to: UInt8.self), cap,
+                                              sp.baseAddress!.assumingMemoryBound(to: UInt8.self), wrapped.count,
+                                              nil, COMPRESSION_ZLIB)
+                }
             }
+            if n > 0 && n < cap { return dst.prefix(n) }
+            if n == 0 { return nil }
+            cap *= 2 // 输出可能被截断（大规则文件压缩比高），扩容重试
         }
-        guard n > 0 else { return nil }
-        return dst.prefix(n)
+        return nil
     }
     static func parse(_ files: [String: Data], extID: String = "") -> BrowserExtension? {
         let manifestKey = files.keys.first { $0.hasSuffix("manifest.json") }
@@ -338,7 +342,7 @@ enum DNRTranslator {
         var out: [[String: Any]] = []
         var skipped = 0
         for rule in raw {
-            if out.count >= 60000 { skipped += 1; continue }
+            if out.count >= 40000 { skipped += 1; continue }
             guard let action = rule["action"] as? [String: Any],
                   let type = action["type"] as? String,
                   let cond = rule["condition"] as? [String: Any] else { skipped += 1; continue }
@@ -623,21 +627,84 @@ struct PopupWebView: UIViewRepresentable {
 }
 
 
-extension Store {
-    // 按 ID 从 Chrome 应用店下载并安装；解析/翻译规则在后台做，不卡主线程。
-    @MainActor func installExtensionFromStore(id: String) async {
-        extInstallMessage = "下载扩展中…"
-        let urlStr = "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=120.0&acceptformat=crx3&x=id%3D\(id)%26installsource%3Dondemand%26uc"
-        guard let url = URL(string: urlStr),
-              let (crxData, _) = try? await URLSession.shared.data(from: url), crxData.count > 1000 else {
-            extInstallMessage = "下载失败，检查网络或链接"; return
+// 带进度的下载器：大包（AdGuard 等）显示百分比，不再无限「安装中」
+final class ExtDownloader: NSObject, URLSessionDownloadDelegate {
+    var onProgress: ((Double) -> Void)?
+    private var cont: CheckedContinuation<(Data, Int), Error>?
+    func download(_ req: URLRequest) async throws -> (Data, Int) {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 120
+        let session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        return try await withCheckedThrowingContinuation { c in
+            cont = c
+            session.downloadTask(with: req).resume()
         }
+    }
+    func urlSession(_ s: URLSession, downloadTask t: URLSessionDownloadTask,
+                    didWriteData n: Int64, totalBytesWritten w: Int64, totalBytesExpectedToWrite e: Int64) {
+        if e > 0 { onProgress?(Double(w) / Double(e)) }
+    }
+    func urlSession(_ s: URLSession, downloadTask t: URLSessionDownloadTask, didFinishDownloadingTo loc: URL) {
+        let status = (t.response as? HTTPURLResponse)?.statusCode ?? 0
+        if let d = try? Data(contentsOf: loc) { cont?.resume(returning: (d, status)) }
+        else { cont?.resume(throwing: URLError(.cannotDecodeContentData)) }
+        cont = nil
+    }
+    func urlSession(_ s: URLSession, task t: URLSessionTask, didCompleteWithError e: Error?) {
+        if let e { cont?.resume(throwing: e); cont = nil }
+    }
+}
+
+extension Store {
+    // 按 ID 从 Chrome 应用店下载并安装：超时、进度、失败重试、错误明示。
+    @MainActor func installExtensionFromStore(id: String) async {
+        guard !extInstalling else { return }
+        extInstalling = true
+        defer { extInstalling = false }
+        let endpoints = [
+            "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=131.0&acceptformat=crx2,crx3&x=id%3D\(id)%26installsource%3Dondemand%26uc",
+            "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=120.0&acceptformat=crx3&x=id%3D\(id)%26installsource%3Dondemand%26uc"
+        ]
+        var crxData: Data?
+        var lastErr = ""
+        for (attempt, urlStr) in endpoints.enumerated() {
+            guard let url = URL(string: urlStr) else { continue }
+            var req = URLRequest(url: url)
+            req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                         forHTTPHeaderField: "User-Agent")
+            extInstallMessage = attempt == 0 ? "下载扩展中…" : "重试下载中…"
+            let dl = ExtDownloader()
+            dl.onProgress = { [weak self] p in
+                Task { @MainActor in self?.extInstallMessage = "下载扩展中 \(Int(p * 100))%" }
+            }
+            do {
+                let (d, status) = try await dl.download(req)
+                if status == 200, d.count > 1000, d.first != UInt8(ascii: "<") { crxData = d; break }
+                lastErr = status == 204 || d.count <= 1000 ? "商店没返回安装包（可能地区/网络限制）" : "商店返回异常（HTTP \(status)）"
+            } catch let e as URLError where e.code == .timedOut {
+                lastErr = "下载超时"
+            } catch {
+                lastErr = "下载失败：\(error.localizedDescription)"
+            }
+        }
+        guard let crxData else {
+            extInstallMessage = "\(lastErr)，点按钮重试"; return
+        }
+        extInstallMessage = "解析扩展包…"
+        let files = await Task.detached(priority: .userInitiated) { ExtensionInstaller.unzip(crxData) }.value
+        guard files.keys.contains(where: { $0.hasSuffix("manifest.json") }) else {
+            extInstallMessage = "解析失败：包里没有 manifest.json，点按钮重试"; return
+        }
+        extInstallMessage = "翻译拦截规则…"
         let ext = await Task.detached(priority: .userInitiated) {
-            ExtensionInstaller.parse(ExtensionInstaller.unzip(crxData), extID: id)
+            ExtensionInstaller.parse(files, extID: id)
         }.value
-        guard let ext else { extInstallMessage = "解析失败：包里没有 manifest.json"; return }
+        guard let ext else { extInstallMessage = "解析失败，点按钮重试"; return }
         self.data.extensions.removeAll { $0.name == ext.name || (!$0.extID.isEmpty && $0.extID == id) }
         self.data.extensions.append(ext)
+        saveNow()
         refreshInjections()
         extInstallMessage = "已安装：\(ext.name)"
     }
