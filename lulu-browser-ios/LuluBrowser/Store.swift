@@ -14,7 +14,7 @@ import Combine
     @Published var sniffEnabled: Bool = UserDefaults.standard.bool(forKey: "sniffEnabled") {
         didSet { UserDefaults.standard.set(sniffEnabled, forKey: "sniffEnabled") }
     }
-    let googleSync = GoogleSync()
+    @Published var googleSync = GoogleSync()
     weak var webView: WKWebView?
     private var cancellables: Set<AnyCancellable> = []
     private var file: URL {
@@ -22,6 +22,10 @@ import Combine
     }
     init() {
         googleSync.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
+        if let d = try? Data(contentsOf: file), let p = try? JSONDecoder().decode(Persisted.self, from: d) { data = p }
+        address = data.tabs[safe: data.activeTab]?.url ?? ""
+    }
+    func load() {
         if let d = try? Data(contentsOf: file), let p = try? JSONDecoder().decode(Persisted.self, from: d) { data = p }
         address = data.tabs[safe: data.activeTab]?.url ?? ""
     }
