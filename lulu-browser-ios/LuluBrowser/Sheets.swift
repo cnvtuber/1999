@@ -509,8 +509,24 @@ struct SettingsSheet: View {
                         TextField("API 地址（OpenAI 兼容）", text: $store.aiBaseURL)
                             .autocapitalization(.none).disableAutocorrection(true).font(.caption)
                         SecureField("API 密钥（自填）", text: $store.aiKey).font(.caption)
-                        TextField("模型", text: $store.aiModel)
+                        Button { store.fetchAIModels() } label: {
+                            HStack {
+                                Label("获取模型", systemImage: "list.bullet.rectangle")
+                                if store.aiModelsLoading { Spacer(); ProgressView() }
+                            }
+                        }.disabled(store.aiModelsLoading)
+                        if !store.aiModelsStatus.isEmpty {
+                            Text(store.aiModelsStatus).font(.caption).foregroundColor(.secondary)
+                        }
+                        if !store.aiModels.isEmpty {
+                            Picker("选择模型", selection: $store.aiModel) {
+                                ForEach(store.aiModels, id: \.self) { m in Text(m).tag(m) }
+                            }
+                        }
+                        TextField("模型（获取不到时手填）", text: $store.aiModel)
                             .autocapitalization(.none).disableAutocorrection(true).font(.caption)
+                        Text("填好 API 地址和密钥，点「获取模型」选一个就行，不用手填模型名。")
+                            .font(.caption).foregroundColor(.secondary)
                         Button { store.testAI() } label: { Label("测试 AI 接口", systemImage: "antenna.radiowaves.left.and.right") }
                         if !store.aiTestStatus.isEmpty {
                             Text(store.aiTestStatus).font(.caption).foregroundColor(.secondary)
@@ -530,7 +546,7 @@ struct SettingsSheet: View {
                     if cleared { Text("已清除").font(.caption).foregroundColor(.green) }
                 }
                 Section("关于") {
-                    LabeledContent("橘子浏览器", value: "1.1.12 (16)")
+                    LabeledContent("橘子浏览器", value: "1.1.18 (22)")
                     LabeledContent("内核", value: "WebKit")
                     NavigationLink("隐私说明") {
                         ScrollView {

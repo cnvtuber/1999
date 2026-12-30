@@ -67,6 +67,9 @@ enum SearchEngine: String, CaseIterable, Identifiable {
     @Published var translateStatus = ""
     @Published var isTranslating = false
     @Published var aiTestStatus = ""
+    @Published var aiModels: [String] = []
+    @Published var aiModelsLoading = false
+    @Published var aiModelsStatus = ""
     private var msToken = ""
     private var msTokenExpiry = Date.distantPast
     @Published var extInstallMessage = ""
@@ -604,14 +607,71 @@ address = displayAddress
         }
     }
     // 规范化 AI 接口地址：容忍没填 /v1、填了完整 /chat/completions、多余斜杠/空格
-    func aiEndpoint() -> URL? {
+    func aiBaseNormalized() -> String {
         var base = aiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         while base.hasSuffix("/") { base = String(base.dropLast()) }
         if base.isEmpty { base = "https://freeapi.dgbmc.top/v1" }
         if !base.contains("://") { base = "https://" + base }
-        if base.hasSuffix("/chat/completions") { return URL(string: base) }
+        if base.hasSuffix("/chat/completions") { base = String(base.dropLast("/chat/completions".count)) }
+        if base.hasSuffix("/models") { base = String(base.dropLast("/models".count)) }
+        while base.hasSuffix("/") { base = String(base.dropLast()) }
         if URL(string: base)?.path.isEmpty ?? true { base += "/v1" }
-        return URL(string: base + "/chat/completions")
+        return base
+    }
+    func aiEndpoint() -> URL? { URL(string: aiBaseNormalized() + "/chat/completions") }
+    func aiModelsEndpoint() -> URL? { URL(string: aiBaseNormalized() + "/models") }
+    // 获取模型列表：填好 API 地址+密钥后拉 /v1/models 选择，不用手填模型名
+    func fetchAIModels() {
+        let key = aiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { aiModelsStatus = "先填 API 密钥，再点「获取模型」"; return }
+        guard let url = aiModelsEndpoint() else { aiModelsStatus = "API 地址不对，检查后再获取模型"; return }
+        aiModelsLoading = true
+        aiModelsStatus = "正在获取模型…"
+        Task { @MainActor in
+            defer { aiModelsLoading = false }
+            var req = URLRequest(url: url, timeoutInterval: 30); req.httpMethod = "GET"
+            req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            do {
+                let (data, resp) = try await URLSession.shared.data(for: req)
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                let obj = try? JSONSerialization.jsonObject(with: data)
+                guard code == 200 else {
+                    let dict = obj as? [String: Any]
+                    let msg = ((dict?["error"] as? [String: Any])?["message"] as? String)
+                        ?? (dict?["message"] as? String)
+                        ?? String(data: data, encoding: .utf8)?.prefix(120).description ?? ""
+                    aiModelsStatus = code == 401 || code == 403
+                        ? "获取模型失败：密钥不对（HTTP \(code)），检查 API 密钥"
+                        : "获取模型失败（HTTP \(code)）\(msg.isEmpty ? "" : "：\(msg)")"
+                    return
+                }
+                var ids: [String] = []
+                func collect(_ items: [Any]) {
+                    for item in items {
+                        if let s = item as? String, !s.isEmpty { ids.append(s) }
+                        else if let d = item as? [String: Any],
+                                let id = (d["id"] as? String) ?? (d["name"] as? String), !id.isEmpty { ids.append(id) }
+                    }
+                }
+                if let dict = obj as? [String: Any] {
+                    if let arr = dict["data"] as? [Any] { collect(arr) }
+                    else if let arr = dict["models"] as? [Any] { collect(arr) }
+                } else if let arr = obj as? [Any] { collect(arr) }
+                var seen = Set<String>()
+                ids = ids.filter { seen.insert($0).inserted }
+                guard !ids.isEmpty else { aiModelsStatus = "接口没返回模型列表，模型名先手填"; return }
+                aiModels = ids
+                if aiModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !ids.contains(aiModel) {
+                    aiModel = ids[0]
+                    aiModelsStatus = "获取到 \(ids.count) 个模型，已自动选第一个，点「选择模型」可换"
+                } else {
+                    aiModelsStatus = "获取到 \(ids.count) 个模型，点「选择模型」切换"
+                }
+            } catch {
+                aiModelsStatus = "获取模型连不上接口：\(error.localizedDescription)"
+            }
+        }
     }
     private func aiTranslate(_ q: String) async -> String? {
         let key = aiKey.trimmingCharacters(in: .whitespacesAndNewlines)
