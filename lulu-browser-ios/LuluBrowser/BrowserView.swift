@@ -17,16 +17,6 @@ enum Theme {
 
 struct OrangeLogo: View {
     var size: CGFloat = 34
-    // 商店详情页扩展 ID：优先读 WebView 实时 URL（SPA 跳转后标签记录可能滞后），
-    // Chrome 商店与 Edge 商店详情页都认，按钮必现于底部工具栏上方。
-    var storeExtID: String? {
-        guard let u = store.webView?.url ?? store.activeURL, let host = u.host else { return nil }
-        let isStore = host == "chromewebstore.google.com"
-            || host == "microsoftedge.microsoft.com"
-            || (host == "chrome.google.com" && u.path.contains("/webstore/"))
-        guard isStore, u.path.contains("/detail/") else { return nil }
-        return ExtensionInstaller.extractExtID(u.absoluteString)
-    }
     var body: some View {
         ZStack {
             Circle().fill(LinearGradient(colors: [Color(red:1,green:0.62,blue:0.15), Color(red:0.94,green:0.42,blue:0.05)],
@@ -76,6 +66,51 @@ struct BrowserView: View {
     @FocusState var addressFocused: Bool
     enum SheetKind: Identifiable { case tabs, bookmarks, scripts, menu, videos, history, downloads, settings, extensions
         var id: Int { hashValue } }
+    // 商店详情页扩展 ID：优先读 WebView 实时 URL（SPA 跳转后标签记录可能滞后），
+    // Chrome 商店与 Edge 商店详情页都认，按钮必现于底部工具栏上方。
+    var storeExtID: String? {
+        guard let u = store.webView?.url ?? store.activeURL, let host = u.host else { return nil }
+        let isStore = host == "chromewebstore.google.com"
+            || host == "microsoftedge.microsoft.com"
+            || (host == "chrome.google.com" && u.path.contains("/webstore/"))
+        guard isStore, u.path.contains("/detail/") else { return nil }
+        return ExtensionInstaller.extractExtID(u.absoluteString)
+    }
+    // 安装悬浮按钮单独抽出，避免 body 表达式过大导致 type-check 超时
+    @ViewBuilder var installOverlay: some View {
+        if let id = storeExtID {
+            VStack {
+                Spacer()
+                Button {
+                    Task { await store.installExtensionFromStore(id: id) }
+                } label: {
+                    Label(store.extInstallMessage.isEmpty ? "安装到橘子浏览器" : store.extInstallMessage,
+                          systemImage: "puzzlepiece.extension.fill")
+                        .font(.subheadline.bold()).foregroundColor(.white)
+                        .padding(.horizontal, 20).padding(.vertical, 12)
+                        .background(Theme.accent).clipShape(Capsule())
+                        .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
+                }
+                .disabled(store.extInstalling)
+                .opacity(store.extInstalling ? 0.75 : 1)
+                .padding(.bottom, 16)
+            }
+            .zIndex(20)
+        }
+    }
+    @ViewBuilder func sheetContent(_ kind: SheetKind) -> some View {
+        switch kind {
+        case .tabs: TabsSheet(initialPrivate: store.isPrivate).environmentObject(store)
+        case .bookmarks: BookmarksSheet().environmentObject(store)
+        case .scripts: ScriptsSheet().environmentObject(store)
+        case .menu: MenuSheet(open: { sheet = $0 }).environmentObject(store)
+        case .videos: VideosSheet().environmentObject(store)
+        case .history: HistorySheet().environmentObject(store)
+        case .downloads: DownloadsSheet().environmentObject(store)
+        case .settings: SettingsSheet().environmentObject(store)
+        case .extensions: ExtensionsSheet().environmentObject(store)
+        }
+    }
     var body: some View {
         VStack(spacing: 0) {
             // 起始页只留页内搜索框，不再与顶部地址栏重复
@@ -97,42 +132,12 @@ struct BrowserView: View {
                     if !sug.isEmpty { suggestionsList(sug) }
                 }
                 if showFind { findBar }
-                if let id = storeExtID {
-                    VStack {
-                        Spacer()
-                        Button {
-                            Task { await store.installExtensionFromStore(id: id) }
-                        } label: {
-                            Label(store.extInstallMessage.isEmpty ? "安装到橘子浏览器" : store.extInstallMessage,
-                                  systemImage: "puzzlepiece.extension.fill")
-                                .font(.subheadline.bold()).foregroundColor(.white)
-                                .padding(.horizontal, 20).padding(.vertical, 12)
-                                .background(Theme.accent).clipShape(Capsule())
-                                .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
-                        }
-                        .disabled(store.extInstalling)
-                        .opacity(store.extInstalling ? 0.75 : 1)
-                        .padding(.bottom, 16)
-                    }
-                    .zIndex(20)
-                }
+                installOverlay
             }
             toolbar
         }
         .background(Color(.systemBackground))
-        .sheet(item: $sheet) { kind in
-            switch kind {
-            case .tabs: TabsSheet(initialPrivate: store.isPrivate).environmentObject(store)
-            case .bookmarks: BookmarksSheet().environmentObject(store)
-            case .scripts: ScriptsSheet().environmentObject(store)
-            case .menu: MenuSheet(open: { sheet = $0 }).environmentObject(store)
-            case .videos: VideosSheet().environmentObject(store)
-            case .history: HistorySheet().environmentObject(store)
-            case .downloads: DownloadsSheet().environmentObject(store)
-            case .settings: SettingsSheet().environmentObject(store)
-            case .extensions: ExtensionsSheet().environmentObject(store)
-            }
-        }
+        .sheet(item: $sheet) { kind in sheetContent(kind) }
         .onChange(of: storeExtID) { _ in if !store.extInstalling { store.extInstallMessage = "" } }
         .onChange(of: store.findRequested) { v in if v { showFind = true; store.findRequested = false } }
         .sheet(item: Binding(get: { store.playingURL.map { PlayerItem(url: $0) } },
