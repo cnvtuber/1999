@@ -527,7 +527,12 @@ struct SettingsSheet: View {
                             .autocapitalization(.none).disableAutocorrection(true).font(.caption)
                         Text("填好 API 地址和密钥，点「获取模型」选一个就行，不用手填模型名。")
                             .font(.caption).foregroundColor(.secondary)
-                        Button { store.testAI() } label: { Label("测试 AI 接口", systemImage: "antenna.radiowaves.left.and.right") }
+                        Button { store.testAI() } label: {
+                            HStack {
+                                Label(store.aiTesting ? "测试中…" : "测试 AI 接口", systemImage: "antenna.radiowaves.left.and.right")
+                                if store.aiTesting { Spacer(); ProgressView() }
+                            }
+                        }.disabled(store.aiTesting)
                         if !store.aiTestStatus.isEmpty {
                             Text(store.aiTestStatus).font(.caption).foregroundColor(.secondary)
                         }
@@ -546,7 +551,7 @@ struct SettingsSheet: View {
                     if cleared { Text("已清除").font(.caption).foregroundColor(.green) }
                 }
                 Section("关于") {
-                    LabeledContent("橘子浏览器", value: "1.1.18 (22)")
+                    LabeledContent("橘子浏览器", value: "1.1.19 (23)")
                     LabeledContent("内核", value: "WebKit")
                     NavigationLink("隐私说明") {
                         ScrollView {

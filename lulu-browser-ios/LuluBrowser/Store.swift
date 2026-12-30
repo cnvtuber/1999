@@ -67,6 +67,8 @@ enum SearchEngine: String, CaseIterable, Identifiable {
     @Published var translateStatus = ""
     @Published var isTranslating = false
     @Published var aiTestStatus = ""
+    @Published var aiTesting = false
+    private var aiTestGeneration = 0
     @Published var aiModels: [String] = []
     @Published var aiModelsLoading = false
     @Published var aiModelsStatus = ""
@@ -673,7 +675,7 @@ address = displayAddress
             }
         }
     }
-    private func aiTranslate(_ q: String) async -> String? {
+    private func aiTranslate(_ q: String, timeout: TimeInterval = 60) async -> String? {
         let key = aiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let model = aiModel.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else {
@@ -684,7 +686,7 @@ address = displayAddress
             translateStatus = "AI 翻译配置不对：检查设置里的 API 地址和模型"
             return nil
         }
-        var req = URLRequest(url: url, timeoutInterval: 60); req.httpMethod = "POST"
+        var req = URLRequest(url: url, timeoutInterval: timeout); req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         let langName = ["zh-CN": "简体中文", "zh-TW": "繁體中文", "en": "English", "ja": "日本語", "ko": "한국어"][translateLang] ?? translateLang
@@ -692,8 +694,13 @@ address = displayAddress
             ["role": "system", "content": "你是翻译引擎。把用户文本翻译为\(langName)，只输出译文，保留 @@@ 分隔符原样和数量，不要解释、不要加引号。"],
             ["role": "user", "content": q]]]
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = timeout
+        cfg.timeoutIntervalForResource = timeout // 硬上限：响应再慢/再滴流，到点必断，不会一直挂着
+        let session = URLSession(configuration: cfg)
+        defer { session.finishTasksAndInvalidate() }
         do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await session.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
             guard code == 200 else {
@@ -714,19 +721,37 @@ address = displayAddress
             }
             translateStatus = "AI 翻译返回空译文，换个模型试试"
             return nil
+        } catch let e as URLError where e.code == .timedOut {
+            translateStatus = "AI 接口超时（\(Int(timeout)) 秒没回应）：检查网络、API 地址和模型"
+            return nil
         } catch {
             translateStatus = "AI 翻译连不上接口：\(error.localizedDescription)"
             return nil
         }
     }
     func testAI() {
-        aiTestStatus = "测试中…"
+        guard !aiTesting else { return } // 防重复点叠任务
+        aiTestGeneration += 1
+        let gen = aiTestGeneration
+        aiTesting = true
+        aiTestStatus = "测试中…（最多等 20 秒）"
+        // 看门狗：25 秒还没结果就强制复位并明示，绝不一直「测试中」
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 25_000_000_000)
+            if gen == aiTestGeneration && aiTesting {
+                aiTesting = false
+                aiTestStatus = "测试超时（25 秒没回应）：检查网络、API 地址和模型，再点一次"
+            }
+        }
         Task { @MainActor in
             let saved = translateStatus
-            if let out = await aiTranslate("Hello, world") {
+            let out = await aiTranslate("Hello, world", timeout: 20)
+            guard gen == aiTestGeneration, aiTesting else { return } // 已被看门狗判超时，迟到结果不覆盖
+            aiTesting = false // 状态必复位
+            if let out {
                 aiTestStatus = "接口通了，译文：\(out.prefix(40))"
             } else {
-                aiTestStatus = translateStatus
+                aiTestStatus = translateStatus.isEmpty ? "测试失败：接口没返回结果，检查 API 地址、密钥和模型" : translateStatus
             }
             translateStatus = saved
         }
