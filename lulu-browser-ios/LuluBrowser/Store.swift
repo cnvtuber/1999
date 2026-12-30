@@ -358,6 +358,60 @@ address = displayAddress
         address = displayAddress; pageTitle = ""; faviconURL = nil; videos = []
         if !url.isEmpty { navigate(url) }
     }
+    // 长按图片：JS touchstart/contextmenu 一触发就回传图片地址缓存到原生，
+    // 原生 context menu 同步取用，不再靠菜单弹出后异步 evaluateJavaScript 竞态回读。
+    var contextImageURL = ""
+    var contextImageAt = Date.distantPast
+    var nativeContextMenuAt = Date.distantPast
+    var customImageMenuAt = Date.distantPast
+    func noteContextImage(_ url: String) {
+        contextImageURL = url.hasPrefix("http") ? url : ""
+        contextImageAt = Date()
+    }
+    var freshContextImage: String? {
+        guard !contextImageURL.isEmpty, Date().timeIntervalSince(contextImageAt) < 15 else { return nil }
+        return contextImageURL
+    }
+    static func googleImageSearchURL(_ img: String) -> String {
+        let enc = img.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? img
+        return "https://www.google.com/searchbyimage?image_url=\(enc)"
+    }
+    // 站点禁用 -webkit-touch-callout 时 WKWebView 原生菜单根本不弹，
+    // JS 长按计时器回传后原生自己弹搜图菜单兜底；原生菜单刚弹过则不重复弹。
+    func presentImageSearchMenuIfNeeded(_ url: String) {
+        noteContextImage(url)
+        guard url.hasPrefix("http") else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self else { return }
+            guard Date().timeIntervalSince(self.nativeContextMenuAt) > 1.2,
+                  Date().timeIntervalSince(self.customImageMenuAt) > 1.2 else { return }
+            self.customImageMenuAt = Date()
+            let priv = self.activeTab?.isPrivate ?? false
+            let alert = UIAlertController(title: "谷歌搜图", message: url, preferredStyle: .actionSheet)
+            alert.addAction(UIAlertAction(title: "谷歌搜图", style: .default) { _ in
+                Task { @MainActor in self.newTab(Self.googleImageSearchURL(url), isPrivate: priv) }
+            })
+            alert.addAction(UIAlertAction(title: "在新标签打开图片", style: .default) { _ in
+                Task { @MainActor in self.newTab(url, isPrivate: priv) }
+            })
+            alert.addAction(UIAlertAction(title: "复制图片地址", style: .default) { _ in
+                UIPasteboard.general.string = url
+            })
+            alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+            guard let scene = UIApplication.shared.connectedScenes
+                    .compactMap({ $0 as? UIWindowScene }).first,
+                  let root = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController
+                    ?? scene.windows.first?.rootViewController else { return }
+            var top = root
+            while let presented = top.presentedViewController { top = presented }
+            if let pop = alert.popoverPresentationController {
+                pop.sourceView = top.view
+                pop.sourceRect = CGRect(x: top.view.bounds.midX, y: top.view.bounds.midY, width: 1, height: 1)
+                pop.permittedArrowDirections = []
+            }
+            top.present(alert, animated: true)
+        }
+    }
     func captureSnapshot() {
         guard let wv = webView, let tab = activeTab, !tab.url.isEmpty else { return }
         let key = tab.id.uuidString

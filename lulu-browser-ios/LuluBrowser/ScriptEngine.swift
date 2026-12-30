@@ -66,6 +66,65 @@ enum ScriptEngine {
         })();
         """
     }
+    // 长按图片捕获：必须 documentStart 常驻注入（所有 frame）。
+    // 旧版在 didFinish 后 evaluateJavaScript 注入、只靠 contextmenu 事件，
+    // SPA/iframe/未加载完的页面根本没钩子，且 iOS 长按图片时 contextmenu
+    // 经常不触发或晚于原生菜单，菜单里就没有「谷歌搜图」。
+    // 现在 touchstart 一按下就找图并回传原生缓存，原生菜单同步取用不竞态；
+    // 站点禁用 -webkit-touch-callout 时原生菜单不弹，JS 长按计时器再回传
+    // ctxLongPress，原生弹自己的搜图菜单兜底，长按必出。
+    static let contextImageJS = """
+    (function(){if(window.__orangeCtxHook)return;window.__orangeCtxHook=1;
+    function abs(u){try{if(!u)return'';var a=new URL(u,location.href).href;
+      return /^https?:/.test(a)?a:''}catch(e){return''}}
+    function srcset(s){if(!s)return'';var best='',bw=-1;
+      String(s).split(',').forEach(function(p){var t=p.trim().split(/\\s+/);
+        var w=t[1]&&/w$/.test(t[1])?parseInt(t[1]):0;
+        if(t[0]&&w>=bw){bw=w;best=t[0]}});return abs(best)}
+    function imgURL(el){if(!el||!el.tagName)return'';
+      var t=el.tagName.toLowerCase();
+      if(t==='img')return abs(el.currentSrc||el.src||el.getAttribute('data-src')
+        ||el.getAttribute('data-original')||'')||srcset(el.srcset||el.getAttribute('data-srcset')||'');
+      if(t==='input'&&el.type==='image')return abs(el.src);
+      if(t==='video')return abs(el.poster);
+      if(t==='image')return abs(el.getAttribute('href')||el.getAttribute('xlink:href')||'');
+      if(t==='source')return srcset(el.srcset||'');
+      try{var bg=getComputedStyle(el).backgroundImage||'';
+        var m=bg.match(/url\\(["']?([^"')]+)["']?\\)/);if(m)return abs(m[1])}catch(e){}
+      return''}
+    function find(target,x,y){var el=target;
+      for(var d=0;el&&d<8;d++,el=el.parentElement){
+        var u=imgURL(el);if(u)return u;
+        if(d<3&&el.querySelector){var im=el.querySelector('img');
+          if(im){u=imgURL(im);if(u)return u}}}
+      if(x!=null&&document.elementsFromPoint){
+        var stack=document.elementsFromPoint(x,y);
+        for(var i=0;i<stack.length;i++){var u2=imgURL(stack[i]);if(u2)return u2;
+          var c=stack[i].closest?stack[i].closest('img'):null;
+          if(c){u2=imgURL(c);if(u2)return u2}}}
+      return''}
+    function report(u,longPress){window.__orangeCtxImg=u||'';window.__orangeCtxAt=Date.now();
+      try{window.webkit.messageHandlers.gm.postMessage(
+        {type:longPress?'ctxLongPress':'ctxImg',url:u||''})}catch(e){}}
+    document.addEventListener('contextmenu',function(e){
+      report(find(e.target,e.clientX,e.clientY),false)},true);
+    var timer=null,sx=0,sy=0,cur='';
+    function cancel(){if(timer){clearTimeout(timer);timer=null}}
+    document.addEventListener('touchstart',function(e){
+      if(e.touches.length!==1){cancel();return}
+      var t=e.touches[0];sx=t.clientX;sy=t.clientY;
+      cur=find(e.target,t.clientX,t.clientY);
+      report(cur,false);cancel();
+      if(cur)timer=setTimeout(function(){timer=null;report(cur,true)},700);
+    },true);
+    document.addEventListener('touchmove',function(e){var t=e.touches[0];
+      if(t&&Math.hypot(t.clientX-sx,t.clientY-sy)>12)cancel()},true);
+    document.addEventListener('touchend',cancel,true);
+    document.addEventListener('touchcancel',cancel,true);
+    document.addEventListener('pointerdown',function(e){
+      if(e.pointerType==='mouse')report(find(e.target,e.clientX,e.clientY),false)},true);
+    })();
+    """
     @MainActor static func installAll(into wv: WKWebView, store: Store) {
         install(into: wv, url: wv.url ?? store.activeURL ?? URL(string: "about:blank")!, store: store)
     }
@@ -86,6 +145,8 @@ enum ScriptEngine {
         }
         var built: [WKUserScript] = []
         func add(_ sc: WKUserScript) { built.append(sc); cc.addUserScript(sc) }
+        // 长按图片捕获钩子永远第一个注入，所有 frame
+        add(WKUserScript(source: Self.contextImageJS, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         // 桌面版伪造脚本最先注入，用户脚本/扩展看到的也是桌面环境
         if store.desktopMode { add(WKUserScript(source: Self.desktopJS, injectionTime: .atDocumentStart, forMainFrameOnly: false)) }
         if store.sniffEnabled { add(WKUserScript(source: VideoSniffer.js, injectionTime: .atDocumentStart, forMainFrameOnly: false)) }
@@ -137,6 +198,10 @@ final class GMHandler: NSObject, WKScriptMessageHandler {
                     let v = FoundVideo(url: u, kind: body["kind"] as? String ?? "video", playing: body["playing"] as? Bool ?? false)
                     if v.playing { store.videos.insert(v, at: 0) } else { store.videos.append(v) }
                 }
+            case "ctxImg":
+                store.noteContextImage(body["url"] as? String ?? "")
+            case "ctxLongPress":
+                store.presentImageSearchMenuIfNeeded(body["url"] as? String ?? "")
             case "installExt":
                 if let id = body["id"] as? String { await store.installExtensionFromStore(id: id) }
             case "xhr":

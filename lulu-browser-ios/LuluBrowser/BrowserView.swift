@@ -1,4 +1,5 @@
 import SwiftUI
+import PhotosUI
 
 enum Theme {
     static let accent = Color(red: 0.96, green: 0.45, blue: 0.08)
@@ -462,6 +463,12 @@ struct NewTabPage: View {
     @State var showAdd = false
     @State var newTitle = ""
     @State var newURL = ""
+    @State var showImageSource = false
+    @State var showPhotoPicker = false
+    @State var showCamera = false
+    @State var pickedPhoto: PhotosPickerItem?
+    @State var imageSearching = false
+    @State var imageSearchStatus = ""
     let cols = Array(repeating: GridItem(.flexible(), spacing: 14), count: 4)
     var body: some View {
         ScrollView {
@@ -479,12 +486,29 @@ struct NewTabPage: View {
                         .autocapitalization(.none).disableAutocorrection(true).keyboardType(.webSearch)
                         .submitLabel(.go).onSubmit { onOpen(query) }
                     Image(systemName: "mic.fill").foregroundColor(.secondary)
-                    Image(systemName: "camera.fill").foregroundColor(.secondary)
+                    // 图片搜索按钮：旧版只是装饰图标没点击，点了没反应；
+                    // 现在点开选相册/拍照，上传谷歌搜图接口出结果。
+                    Button { showImageSource = true } label: {
+                        if imageSearching {
+                            ProgressView().frame(width: 36, height: 44)
+                        } else {
+                            Image(systemName: "camera.fill").foregroundColor(Theme.accent)
+                                .frame(width: 36, height: 44).contentShape(Rectangle())
+                        }
+                    }
+                    .buttonStyle(SoftPressButtonStyle(scale: 0.86))
+                    .disabled(imageSearching)
+                    .accessibilityLabel("图片搜索")
                 }
                 .padding(.horizontal, 17).frame(height: 50)
                 .background(Theme.card).clipShape(Capsule())
                 .overlay(Capsule().stroke(Color(.separator).opacity(0.45), lineWidth: 1))
                 .shadow(color: .black.opacity(0.07), radius: 8, y: 3)
+                if !imageSearchStatus.isEmpty {
+                    Text(imageSearchStatus).font(.caption).foregroundColor(Theme.accent)
+                        .multilineTextAlignment(.center)
+                        .transition(.opacity.combined(with: .offset(y: -4)))
+                }
                 if store.isPrivate {
                     Label("无痕模式：不记录历史，关闭即清除", systemImage: "eyeglasses")
                         .font(.caption).foregroundColor(.secondary)
@@ -587,6 +611,53 @@ struct NewTabPage: View {
                 newTitle = ""; newURL = ""
             }
         }
+        .confirmationDialog("谷歌搜图", isPresented: $showImageSource, titleVisibility: .visible) {
+            Button("从相册选图") { showPhotoPicker = true }
+            if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                Button("拍照搜图") { showCamera = true }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("选一张图片上传到谷歌搜图")
+        }
+        .photosPicker(isPresented: $showPhotoPicker, selection: $pickedPhoto, matching: .images)
+        .onChange(of: pickedPhoto) { item in
+            guard let item else { return }
+            pickedPhoto = nil
+            Task {
+                imageSearching = true; imageSearchStatus = "正在读取图片…"
+                defer { imageSearching = false }
+                do {
+                    guard let data = try await item.loadTransferable(type: Data.self),
+                          let image = UIImage(data: data) else {
+                        imageSearchStatus = "搜图失败：读不到这张图片，换一张试试"; return
+                    }
+                    try await uploadAndSearch(image)
+                } catch {
+                    imageSearchStatus = "搜图失败：\(error.localizedDescription)"
+                }
+            }
+        }
+        .sheet(isPresented: $showCamera) {
+            CameraPicker { image in
+                showCamera = false
+                guard let image else { return }
+                Task {
+                    imageSearching = true
+                    defer { imageSearching = false }
+                    do { try await uploadAndSearch(image) }
+                    catch { imageSearchStatus = "搜图失败：\(error.localizedDescription)" }
+                }
+            }
+            .ignoresSafeArea()
+        }
+        .animation(.orangeSpring, value: imageSearchStatus)
+    }
+    @MainActor func uploadAndSearch(_ image: UIImage) async throws {
+        imageSearchStatus = "正在上传图片到谷歌搜图…"
+        let url = try await GoogleImageSearch.upload(image)
+        imageSearchStatus = ""
+        onOpen(url.absoluteString)
     }
     func card(_ icon: String, _ title: String, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
@@ -610,3 +681,99 @@ struct NewTabPage: View {
 }
 
 struct PlayerItem: Identifiable { var url: URL; var id: String { url.absoluteString } }
+
+// MARK: - 谷歌搜图上传（主页相机按钮）
+// 相册/拍照选图 -> multipart 上传 google.com/searchbyimage/upload ->
+// 拦截 302 拿结果页地址在当前标签打开。接口已实测：上传返回 302 到
+// google.com/search?...&udm=26 图片搜索结果页。
+enum GoogleImageSearch {
+    struct SearchError: LocalizedError {
+        var msg: String
+        var errorDescription: String? { msg }
+    }
+    static func upload(_ image: UIImage) async throws -> URL {
+        guard let data = jpegData(image) else {
+            throw SearchError(msg: "图片处理失败，换一张试试")
+        }
+        let boundary = "----OrangeBrowser\(UUID().uuidString)"
+        var body = Data()
+        func field(_ name: String, _ value: String) {
+            body.append(Data("--\(boundary)\r\n".utf8))
+            body.append(Data("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".utf8))
+            body.append(Data("\(value)\r\n".utf8))
+        }
+        body.append(Data("--\(boundary)\r\n".utf8))
+        body.append(Data("Content-Disposition: form-data; name=\"encoded_image\"; filename=\"image.jpg\"\r\n".utf8))
+        body.append(Data("Content-Type: image/jpeg\r\n\r\n".utf8))
+        body.append(data)
+        body.append(Data("\r\n".utf8))
+        field("image_content", "")
+        field("filename", "image.jpg")
+        body.append(Data("--\(boundary)--\r\n".utf8))
+        var req = URLRequest(url: URL(string: "https://www.google.com/searchbyimage/upload")!)
+        req.httpMethod = "POST"
+        req.httpBody = body
+        req.timeoutInterval = 60
+        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+                     forHTTPHeaderField: "User-Agent")
+        req.setValue("https://www.google.com/", forHTTPHeaderField: "Referer")
+        let delegate = RedirectStopper()
+        let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        let (_, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse {
+            if (300..<400).contains(http.statusCode),
+               let loc = http.value(forHTTPHeaderField: "Location"),
+               let url = URL(string: loc) {
+                return url
+            }
+            if let final = resp.url, final.absoluteString.contains("google.com/search") {
+                return final
+            }
+            throw SearchError(msg: "谷歌搜图上传失败（HTTP \(http.statusCode)），稍后再试")
+        }
+        throw SearchError(msg: "谷歌搜图上传失败（无响应），检查网络再试")
+    }
+    // 缩到最长边 1600 再转 JPEG，上传快、谷歌也够认
+    static func jpegData(_ image: UIImage) -> Data? {
+        let maxSide: CGFloat = 1600
+        let size = image.size
+        guard size.width > 0, size.height > 0 else { return nil }
+        let scale = min(1, maxSide / max(size.width, size.height))
+        if scale >= 1 { return image.jpegData(compressionQuality: 0.85) }
+        let target = CGSize(width: size.width * scale, height: size.height * scale)
+        let renderer = UIGraphicsImageRenderer(size: target)
+        let resized = renderer.image { _ in image.draw(in: CGRect(origin: .zero, size: target)) }
+        return resized.jpegData(compressionQuality: 0.85)
+    }
+    final class RedirectStopper: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest,
+                        completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+}
+
+struct CameraPicker: UIViewControllerRepresentable {
+    var onPick: (UIImage?) -> Void
+    func makeCoordinator() -> Coord { Coord(onPick: onPick) }
+    func makeUIViewController(context: Context) -> UIImagePickerController {
+        let picker = UIImagePickerController()
+        picker.sourceType = .camera
+        picker.delegate = context.coordinator
+        return picker
+    }
+    func updateUIViewController(_ vc: UIImagePickerController, context: Context) {}
+    final class Coord: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+        let onPick: (UIImage?) -> Void
+        init(onPick: @escaping (UIImage?) -> Void) { self.onPick = onPick }
+        func imagePickerController(_ picker: UIImagePickerController,
+                                   didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+            onPick(info[.originalImage] as? UIImage)
+        }
+        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) { onPick(nil) }
+    }
+}

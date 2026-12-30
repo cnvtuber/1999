@@ -140,15 +140,8 @@ final class TabCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         }
     }
     func webView(_ wv: WKWebView, didFinish n: WKNavigation!) {
-        // 长按图片时记下图片地址，供「谷歌搜图」菜单用
-        wv.evaluateJavaScript("""
-        (function(){if(window.__orangeCtxHook)return;window.__orangeCtxHook=1;
-        document.addEventListener('contextmenu',function(e){
-          var t=e.target,img=t&&t.closest?t.closest('img'):null;
-          if(!img&&e.clientX!=null){var el=document.elementFromPoint(e.clientX,e.clientY);
-            img=el&&el.closest?el.closest('img'):null;}
-          window.__orangeCtxImg=img?(img.currentSrc||img.src||''):'';},true);})()
-        """, completionHandler: nil)
+        // 长按图片捕获钩子由 ScriptEngine 在 documentStart 常驻注入（所有 frame），
+        // 不再 didFinish 后临时注入——SPA/iframe/未加载完时旧钩子根本不存在。
         sync(wv, record: true)
         if isActive { store.applyFont(); store.captureSnapshot() }
     }
@@ -188,43 +181,69 @@ final class TabCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
     func webView(_ wv: WKWebView, contextMenuConfigurationForElement elementInfo: WKContextMenuElementInfo,
                  completionHandler: @escaping (UIContextMenuConfiguration?) -> Void) {
         let link = elementInfo.linkURL
-        let store = self.store
         let priv = store.data.tabs.first { $0.id == tabID }?.isPrivate ?? false
-        wv.evaluateJavaScript("window.__orangeCtxImg||''") { v, _ in
-            let img = (v as? String).flatMap { $0.hasPrefix("http") ? $0 : nil }
-            guard link != nil || img != nil else { completionHandler(nil); return }
-            let cfg = UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
-                var items: [UIMenuElement] = []
-                if let img {
-                    items.append(UIAction(title: "谷歌搜图", image: UIImage(systemName: "camera.viewfinder")) { _ in
-                        let enc = img.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? img
-                        Task { @MainActor in
-                            store.newTab("https://www.google.com/searchbyimage?image_url=\(enc)", isPrivate: priv)
-                        }
-                    })
-                    items.append(UIAction(title: "复制图片地址", image: UIImage(systemName: "photo")) { _ in
-                        UIPasteboard.general.string = img
-                    })
-                }
-                if let link {
-                    items.append(UIAction(title: "在新标签页打开", image: UIImage(systemName: "plus.square.on.square")) { _ in
-                        Task { @MainActor in store.newTab(link.absoluteString, isPrivate: priv) }
-                    })
-                    items.append(UIAction(title: "复制链接", image: UIImage(systemName: "doc.on.doc")) { _ in
-                        UIPasteboard.general.string = link.absoluteString
-                    })
-                    items.append(UIAction(title: "下载链接", image: UIImage(systemName: "arrow.down.circle")) { _ in
-                        Task { @MainActor in store.startDownload(link) }
-                    })
-                    items.append(UIAction(title: "分享链接", image: UIImage(systemName: "square.and.arrow.up")) { _ in
-                        let vc = UIActivityViewController(activityItems: [link], applicationActivities: nil)
-                        UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-                            .first?.windows.first?.rootViewController?.present(vc, animated: true)
-                    })
-                }
-                return UIMenu(title: img ?? link?.absoluteString ?? "", children: items)
+        // 自定义兜底菜单刚弹过就不再叠原生菜单，避免双弹
+        if Date().timeIntervalSince(store.customImageMenuAt) < 1.2 {
+            completionHandler(nil); return
+        }
+        store.nativeContextMenuAt = Date()
+        // 图片地址优先用 JS touchstart 回传的原生缓存，同步取用；
+        // 旧版菜单弹出后才异步 evaluateJavaScript 回读，contextmenu 没触发/
+        // 钩子没注入时读到空，图片又不是链接就 completion(nil) 走系统菜单没搜图。
+        let linkImage = link.flatMap { u -> String? in
+            ["jpg", "jpeg", "png", "gif", "webp", "bmp", "avif"].contains(u.pathExtension.lowercased())
+                ? u.absoluteString : nil
+        }
+        if let img = store.freshContextImage ?? linkImage {
+            completionHandler(makeContextMenu(img: img, link: link, priv: priv)); return
+        }
+        if link != nil {
+            completionHandler(makeContextMenu(img: nil, link: link, priv: priv)); return
+        }
+        // 缓存没有再回读 JS（带时间戳防旧图），仍没有才走系统默认菜单
+        wv.evaluateJavaScript("(window.__orangeCtxImg||'')+'|'+(window.__orangeCtxAt||0)") { [weak self] v, _ in
+            guard let self else { completionHandler(nil); return }
+            var img: String?
+            if let s = v as? String, let bar = s.lastIndex(of: "|") {
+                let url = String(s[..<bar])
+                let at = Double(s[s.index(after: bar)...]) ?? 0
+                if url.hasPrefix("http"), Date().timeIntervalSince1970 * 1000 - at < 15000 { img = url }
             }
-            completionHandler(cfg)
+            completionHandler(img.map { self.makeContextMenu(img: $0, link: link, priv: priv) })
+        }
+    }
+    func makeContextMenu(img: String?, link: URL?, priv: Bool) -> UIContextMenuConfiguration {
+        let store = self.store
+        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
+            var items: [UIMenuElement] = []
+            if let img {
+                items.append(UIAction(title: "谷歌搜图", image: UIImage(systemName: "camera.viewfinder")) { _ in
+                    Task { @MainActor in store.newTab(Store.googleImageSearchURL(img), isPrivate: priv) }
+                })
+                items.append(UIAction(title: "在新标签打开图片", image: UIImage(systemName: "photo")) { _ in
+                    Task { @MainActor in store.newTab(img, isPrivate: priv) }
+                })
+                items.append(UIAction(title: "复制图片地址", image: UIImage(systemName: "doc.on.doc")) { _ in
+                    UIPasteboard.general.string = img
+                })
+            }
+            if let link {
+                items.append(UIAction(title: "在新标签页打开", image: UIImage(systemName: "plus.square.on.square")) { _ in
+                    Task { @MainActor in store.newTab(link.absoluteString, isPrivate: priv) }
+                })
+                items.append(UIAction(title: "复制链接", image: UIImage(systemName: "link")) { _ in
+                    UIPasteboard.general.string = link.absoluteString
+                })
+                items.append(UIAction(title: "下载链接", image: UIImage(systemName: "arrow.down.circle")) { _ in
+                    Task { @MainActor in store.startDownload(link) }
+                })
+                items.append(UIAction(title: "分享链接", image: UIImage(systemName: "square.and.arrow.up")) { _ in
+                    let vc = UIActivityViewController(activityItems: [link], applicationActivities: nil)
+                    UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+                        .first?.windows.first?.rootViewController?.present(vc, animated: true)
+                })
+            }
+            return UIMenu(title: img ?? link?.absoluteString ?? "", children: items)
         }
     }
     func webView(_ wv: WKWebView, runJavaScriptAlertPanelWithMessage m: String,
