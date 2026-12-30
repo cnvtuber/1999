@@ -1,9 +1,27 @@
 import SwiftUI
 
 enum Theme {
-    static let accent = Color(red: 0.10, green: 0.45, blue: 0.95)
-    static let grad = LinearGradient(colors: [Color(red:0.16,green:0.55,blue:1), Color(red:0.55,green:0.35,blue:1)],
-                                     startPoint: .leading, endPoint: .trailing)
+    static let accent = Color(red: 0.96, green: 0.45, blue: 0.08)
+    static let warm = Color(red: 1.0, green: 0.985, blue: 0.965)
+}
+
+struct OrangeLogo: View {
+    var size: CGFloat = 34
+    var body: some View {
+        ZStack {
+            Circle().fill(LinearGradient(colors: [Color(red:1,green:0.62,blue:0.15), Color(red:0.94,green:0.42,blue:0.05)],
+                                         startPoint: .topLeading, endPoint: .bottomTrailing))
+            Ellipse().fill(Color.white.opacity(0.45))
+                .frame(width: size*0.34, height: size*0.20)
+                .offset(x: -size*0.18, y: -size*0.20).rotationEffect(.degrees(-25))
+            Capsule().fill(Color(red:0.16,green:0.55,blue:0.25))
+                .frame(width: size*0.42, height: size*0.20)
+                .offset(x: size*0.14, y: -size*0.46).rotationEffect(.degrees(-18))
+            RoundedRectangle(cornerRadius: 2).fill(Color(red:0.45,green:0.30,blue:0.12))
+                .frame(width: size*0.09, height: size*0.20)
+                .offset(y: -size*0.50)
+        }.frame(width: size, height: size)
+    }
 }
 
 struct FaviconView: View {
@@ -40,6 +58,7 @@ struct BrowserView: View {
         var id: Int { hashValue } }
     var body: some View {
         VStack(spacing: 0) {
+            titleBar
             addressBar
             if store.isLoading || (store.progress > 0 && store.progress < 1) {
                 ProgressView(value: max(store.progress, 0.05)).progressViewStyle(.linear).tint(Theme.accent)
@@ -76,6 +95,27 @@ struct BrowserView: View {
         .sheet(isPresented: $showShare) {
             if let u = store.activeURL { ShareSheet(items: [u]) }
         }
+    }
+    var titleBar: some View {
+        HStack(spacing: 9) {
+            OrangeLogo(size: 30)
+            VStack(alignment: .leading, spacing: 0) {
+                Text("橘子浏览器").font(.subheadline.bold()).foregroundColor(.primary)
+                HStack(spacing: 4) {
+                    Circle().fill(Color.green).frame(width: 6, height: 6)
+                    Text(store.isPrivate ? "无痕模式" : "在线").font(.caption2).foregroundColor(.secondary)
+                }
+            }
+            Spacer()
+            Button { sheet = .scripts } label: {
+                Label("\(store.data.scripts.filter { $0.enabled }.count)", systemImage: "bolt.fill")
+                    .font(.caption.bold()).foregroundColor(Theme.accent)
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .overlay(Capsule().stroke(Theme.accent.opacity(0.5), style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+            }
+        }
+        .padding(.horizontal, 14).padding(.top, 4).padding(.bottom, 2)
+        .background(Theme.warm)
     }
     var addressBar: some View {
         HStack(spacing: 8) {
@@ -127,7 +167,7 @@ struct BrowserView: View {
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 6)
-        .background(.ultraThinMaterial)
+        .background(Theme.warm)
     }
     var suggestionsList: some View {
         VStack(spacing: 0) {
@@ -167,8 +207,9 @@ struct BrowserView: View {
             toolBtn("chevron.left", store.canBack) { store.webView?.goBack() }
             toolBtn("chevron.right", store.canForward) { store.webView?.goForward() }
             Button { store.newTab(isPrivate: store.isPrivate) } label: {
-                Image(systemName: "plus").font(.title3.weight(.semibold)).foregroundColor(.primary)
-                    .frame(width: 42, height: 42).background(Color(.secondarySystemBackground)).clipShape(Circle())
+                Image(systemName: "plus").font(.title3.weight(.bold)).foregroundColor(.white)
+                    .frame(width: 42, height: 42).background(Theme.accent).clipShape(Circle())
+                    .shadow(color: Theme.accent.opacity(0.35), radius: 5, y: 2)
             }.frame(maxWidth: .infinity)
             Button { sheet = .tabs } label: {
                 ZStack {
@@ -180,7 +221,7 @@ struct BrowserView: View {
             toolBtn("ellipsis", true) { sheet = .menu }
         }
         .padding(.horizontal, 10).padding(.top, 6).padding(.bottom, 2)
-        .background(.ultraThinMaterial)
+        .background(Theme.warm)
         .overlay(Divider(), alignment: .top)
     }
     func toolBtn(_ icon: String, _ enabled: Bool, _ action: @escaping () -> Void) -> some View {
@@ -203,8 +244,8 @@ struct NewTabPage: View {
         ScrollView {
             VStack(spacing: 26) {
                 Spacer(minLength: 36)
-                Text("噜噜浏览器").font(.system(size: 30, weight: .bold))
-                    .foregroundStyle(Theme.grad)
+                OrangeLogo(size: 76)
+                Text("橘子浏览器").font(.system(size: 28, weight: .bold)).foregroundColor(.primary)
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass").foregroundColor(.secondary)
                     TextField("搜索或输入网址", text: $query)
@@ -219,6 +260,22 @@ struct NewTabPage: View {
                 .background(Color(.secondarySystemBackground)).clipShape(Capsule())
                 .overlay(Capsule().stroke(Color(.separator).opacity(0.5), lineWidth: 1))
                 .shadow(color: .black.opacity(0.06), radius: 6, y: 2)
+                HStack(spacing: 10) {
+                    ForEach(store.data.bookmarks.prefix(3)) { bm in
+                        Button { onOpen(bm.url) } label: {
+                            Label(bm.title, systemImage: "star").font(.caption).foregroundColor(.primary)
+                                .lineLimit(1).padding(.horizontal, 12).padding(.vertical, 7)
+                                .overlay(Capsule().stroke(Color.secondary.opacity(0.45),
+                                         style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+                        }
+                    }
+                    Button { showAdd = true } label: {
+                        Label("添加快捷方式", systemImage: "plus").font(.caption).foregroundColor(Theme.accent)
+                            .padding(.horizontal, 12).padding(.vertical, 7)
+                            .overlay(Capsule().stroke(Theme.accent.opacity(0.55),
+                                     style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+                    }
+                }
                 if store.isPrivate {
                     Label("无痕标签：不记录历史，关闭即清除", systemImage: "eyeglasses")
                         .font(.caption).foregroundColor(.secondary)
@@ -271,7 +328,7 @@ struct NewTabPage: View {
             }
             .padding(.horizontal, 22)
         }
-        .background(Color(.systemBackground))
+        .background(Theme.warm)
         .alert("添加快捷方式", isPresented: $showAdd) {
             TextField("名称", text: $newTitle)
             TextField("网址", text: $newURL).autocapitalization(.none)
