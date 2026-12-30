@@ -215,22 +215,22 @@ enum ExtensionInstaller {
             (try? JSONSerialization.data(withJSONObject: a)).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
         }
         let name = ext.name.replacingOccurrences(of: "'", with: "\\'")
-        return """
+        return #"""
         (function(){
           function glob(p,v){ if(p==='<all_urls>') return true;
-            var re='^'+p.replace(/[.+?^${}()|[\]\\]/g,'\\\\$&').replace(/\*/g,'.*')+'$';
+            var re='^'+p.replace(/[.+?^${}()|[\]\\]/g,'\\$&').replace(/\*/g,'.*')+'$';
             re=re.replace('://.*\\.','://(.*\\.)?');
             try{return new RegExp(re).test(v);}catch(e){return false;} }
           var url=location.href;
-          var inc=\(json(ext.matches)), exc=\(json(ext.excludeMatches));
+          var inc=\#(json(ext.matches)), exc=\#(json(ext.excludeMatches));
           if(exc.some(function(p){return glob(p,url)})) return;
           if(inc.length && !inc.some(function(p){return glob(p,url)})) return;
           window.__orangeExt=window.__orangeExt||{};
-          try{ (function(){ \(ext.contentJS) })();
-            window.__orangeExt['\(name)']=true;
-          }catch(e){ window.__orangeExt['\(name)']='error: '+e.message; console.error('[橘子扩展 \(name)]',e); }
+          try{ (function(){ \#(ext.contentJS) })();
+            window.__orangeExt['\#(name)']=true;
+          }catch(e){ window.__orangeExt['\#(name)']='error: '+e.message; console.error('[橘子扩展 \#(name)]',e); }
         })();
-        """
+        """#
     }
     static func chromeShim(extID: String) -> String {
         """
