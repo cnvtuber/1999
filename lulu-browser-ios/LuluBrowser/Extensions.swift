@@ -629,15 +629,15 @@ extension Store {
         extInstallMessage = "下载扩展中…"
         let urlStr = "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=120.0&acceptformat=crx3&x=id%3D\(id)%26installsource%3Dondemand%26uc"
         guard let url = URL(string: urlStr),
-              let (data, _) = try? await URLSession.shared.data(from: url), data.count > 1000 else {
+              let (crxData, _) = try? await URLSession.shared.data(from: url), crxData.count > 1000 else {
             extInstallMessage = "下载失败，检查网络或链接"; return
         }
         let ext = await Task.detached(priority: .userInitiated) {
-            ExtensionInstaller.parse(ExtensionInstaller.unzip(data), extID: id)
+            ExtensionInstaller.parse(ExtensionInstaller.unzip(crxData), extID: id)
         }.value
         guard let ext else { extInstallMessage = "解析失败：包里没有 manifest.json"; return }
-        data.extensions.removeAll { $0.name == ext.name || (!$0.extID.isEmpty && $0.extID == id) }
-        data.extensions.append(ext)
+        self.data.extensions.removeAll { $0.name == ext.name || (!$0.extID.isEmpty && $0.extID == id) }
+        self.data.extensions.append(ext)
         refreshInjections()
         extInstallMessage = "已安装：\(ext.name)"
     }
