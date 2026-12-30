@@ -113,20 +113,22 @@ ProgressView(value: progress).tint(.orange)
             }
         }
     }
-    func downloadToAlbum(_ v: FoundVideo) async {
+    @MainActor func downloadToAlbum(_ v: FoundVideo) async {
         guard let u = URL(string: v.url) else { return }
         message = "下载中…"; progress = 0; progressLabel = ""
         do {
             let dest: URL
             var note = ""
             if v.kind == "m3u8" {
+                let progressB = $progress, labelB = $progressLabel
                 let r = try await HLSDownloader.download(u, referer: store.activeURL?.absoluteString) { p, label in
-                    Task { @MainActor in progress = p; progressLabel = label }
+                    progressB.wrappedValue = p; labelB.wrappedValue = label
                 }
                 dest = r.url; note = r.note
             } else {
+                let progressB = $progress
                 let tmp = try await Downloader.shared.download(u) { p in
-                    Task { @MainActor in progress = p }
+                    progressB.wrappedValue = p
                 }
                 let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
                 var name = u.lastPathComponent
@@ -161,8 +163,8 @@ ProgressView(value: progress).tint(.orange)
 final class Downloader: NSObject, URLSessionDownloadDelegate {
     static let shared = Downloader()
     private var cont: CheckedContinuation<URL, Error>?
-    private var onProgress: ((Double) -> Void)?
-    func download(_ url: URL, progress: @escaping (Double) -> Void) async throws -> URL {
+    private var onProgress: (@MainActor (Double) -> Void)?
+    func download(_ url: URL, progress: @escaping @MainActor (Double) -> Void) async throws -> URL {
         onProgress = progress
         return try await withCheckedThrowingContinuation { c in
             cont = c
@@ -172,7 +174,7 @@ final class Downloader: NSObject, URLSessionDownloadDelegate {
     }
     func urlSession(_ s: URLSession, downloadTask: URLSessionDownloadTask,
                     didWriteData written: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite expected: Int64) {
-        if expected > 0 { onProgress?(Double(totalBytesWritten) / Double(expected)) }
+        if expected > 0 { let cb = onProgress, v = Double(totalBytesWritten) / Double(expected); Task { @MainActor in cb?(v) } }
     }
     func urlSession(_ s: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
         let dest = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -245,8 +247,8 @@ enum HLSDownloader {
     private struct Media { var segs: [Seg]; var initSeg: Seg?; var isFMP4: Bool; var live: Bool }
 
     static func download(_ url: URL, referer: String?,
-                         progress: @escaping (Double, String) -> Void) async throws -> Result {
-        progress(0.01, "解析播放列表…")
+                         progress: @escaping @MainActor (Double, String) -> Void) async throws -> Result {
+        await progress(0.01, "解析播放列表…")
         let (mediaURL, audioURL) = try await resolveMaster(url, referer: referer)
         let media = try await parseMedia(mediaURL, referer: referer)
         guard !media.segs.isEmpty else { throw HLSError.badPlaylist("没有分片") }
@@ -260,16 +262,16 @@ enum HLSDownloader {
         var note = media.live ? "（直播流，只下了当前已有分片）" : ""
         // 独立音频轨：下音频分片后混流成 mp4
         if let audioURL {
-            progress(0.87, "下载音频轨…")
+            await progress(0.87, "下载音频轨…")
             if let audioMedia = try? await parseMedia(audioURL, referer: referer), !audioMedia.segs.isEmpty {
                 let audioRaw = docs.appendingPathComponent("lulu-hls-\(stamp)-audio.\(audioMedia.isFMP4 ? "m4a" : "ts")")
                 if (try? await downloadMedia(audioMedia, referer: referer, to: audioRaw) { _, _ in }) != nil {
-                    progress(0.93, "混流音视频…")
+                    await progress(0.93, "混流音视频…")
                     let muxed = docs.appendingPathComponent("lulu-hls-\(stamp)-mux.mp4")
                     if await mux(video: raw, audio: audioRaw, to: muxed) {
                         try? FileManager.default.removeItem(at: raw)
                         try? FileManager.default.removeItem(at: audioRaw)
-                        progress(1, "完成")
+                        await progress(1, "完成")
                         return Result(url: muxed, note: note)
                     }
                     note += "（音频混流失败，只保存了视频轨）"
@@ -278,15 +280,15 @@ enum HLSDownloader {
         }
         // ts/fMP4 尽量转封装成 mp4 存相册；失败保留原文件存文件
         if rawExt != "mp4" || media.isFMP4 {
-            progress(0.95, "转封装 mp4…")
+            await progress(0.95, "转封装 mp4…")
             let mp4 = docs.appendingPathComponent("lulu-hls-\(stamp)-final.mp4")
             if await exportMP4(asset: AVURLAsset(url: raw), to: mp4) {
                 try? FileManager.default.removeItem(at: raw)
-                progress(1, "完成")
+                await progress(1, "完成")
                 return Result(url: mp4, note: note)
             }
         }
-        progress(1, "完成")
+        await progress(1, "完成")
         return Result(url: raw, note: note)
     }
 
@@ -413,7 +415,7 @@ enum HLSDownloader {
         return Data(out.suffix(16))
     }
     private static func downloadMedia(_ media: Media, referer: String?, to dest: URL,
-                                      progress: @escaping (Double, String) -> Void) async throws {
+                                      progress: @escaping @MainActor (Double, String) -> Void) async throws {
         FileManager.default.createFile(atPath: dest.path, contents: nil)
         let fh = try FileHandle(forWritingTo: dest)
         defer { try? fh.close() }
@@ -443,7 +445,7 @@ enum HLSDownloader {
         for (i, seg) in media.segs.enumerated() {
             try Task.checkCancellation()
             try await write(seg)
-            progress(Double(i + 1) / Double(media.segs.count),
+            await progress(Double(i + 1) / Double(media.segs.count),
                      "下载分片 \(i + 1)/\(media.segs.count)（\(Int(Double(i + 1) / Double(media.segs.count) * 100))%）")
         }
     }
@@ -456,19 +458,23 @@ enum HLSDownloader {
     private static func aesDecrypt(_ data: Data, key: Data, iv: Data) -> Data? {
         for options in [CCOptions(kCCOptionPKCS7Padding), CCOptions(0)] {
             var out = Data(count: data.count + kCCBlockSizeAES128)
-            var moved = 0
+            let inCount = data.count, outCount = out.count
+            let movedPtr = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+            movedPtr.initialize(to: 0)
+            defer { movedPtr.deinitialize(count: 1); movedPtr.deallocate() }
             let status = out.withUnsafeMutableBytes { outBuf in
                 data.withUnsafeBytes { inBuf in
                     key.withUnsafeBytes { keyBuf in
                         iv.withUnsafeBytes { ivBuf in
                             CCCrypt(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES), options,
                                     keyBuf.baseAddress, kCCKeySizeAES128, ivBuf.baseAddress,
-                                    inBuf.baseAddress, data.count,
-                                    outBuf.baseAddress, out.count, &moved)
+                                    inBuf.baseAddress, inCount,
+                                    outBuf.baseAddress, outCount, movedPtr)
                         }
                     }
                 }
             }
+            let moved = movedPtr.pointee
             if status == kCCSuccess, moved > 0 { return Data(out.prefix(moved)) }
         }
         return nil
@@ -480,8 +486,9 @@ enum HLSDownloader {
         session.outputURL = dest
         session.outputFileType = .mp4
         session.shouldOptimizeForNetworkUse = true
+        nonisolated(unsafe) let s = session
         return await withCheckedContinuation { cont in
-            session.exportAsynchronously { cont.resume(returning: session.status == .completed) }
+            s.exportAsynchronously { cont.resume(returning: s.status == .completed) }
         }
     }
     private static func mux(video: URL, audio: URL, to dest: URL) async -> Bool {
