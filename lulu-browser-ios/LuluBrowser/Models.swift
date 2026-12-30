@@ -1,6 +1,6 @@
 import Foundation
 
-struct Bookmark: Codable, Identifiable { var id = UUID(); var title: String; var url: String }
+struct Bookmark: Codable, Identifiable { var id = UUID(); var title: String; var url: String; var folder: String? = nil }
 struct TabState: Codable, Identifiable { var id = UUID(); var url: String; var title: String = "" }
 
 struct UserScript: Codable, Identifiable {

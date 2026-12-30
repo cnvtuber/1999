@@ -1,5 +1,6 @@
 import Foundation
 import WebKit
+import Combine
 
 @MainActor final class Store: ObservableObject {
     @Published var data = Persisted()
@@ -13,16 +14,20 @@ import WebKit
     @Published var sniffEnabled: Bool = UserDefaults.standard.bool(forKey: "sniffEnabled") {
         didSet { UserDefaults.standard.set(sniffEnabled, forKey: "sniffEnabled") }
     }
+    let googleSync = GoogleSync()
     weak var webView: WKWebView?
+    private var cancellables: Set<AnyCancellable> = []
     private var file: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("lulu.json")
     }
     init() {
+        googleSync.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
         if let d = try? Data(contentsOf: file), let p = try? JSONDecoder().decode(Persisted.self, from: d) { data = p }
         address = data.tabs[safe: data.activeTab]?.url ?? ""
     }
     func save() {
         if let d = try? JSONEncoder().encode(data) { try? d.write(to: file) }
+        googleSync.scheduleAutoSync(store: self)
     }
     var activeURL: URL? { URL(string: data.tabs[safe: data.activeTab]?.url ?? "") }
     func navigate(_ text: String) {

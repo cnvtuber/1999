@@ -30,21 +30,79 @@ struct TabsSheet: View {
 struct BookmarksSheet: View {
     @EnvironmentObject var store: Store
     @Environment(\.dismiss) var dismiss
+    @State var showImport = false
+    @State var exportDoc: BookmarkExportDoc?
+    @State var message = ""
     var body: some View {
         NavigationView {
             List {
-                ForEach(store.data.bookmarks) { b in
-                    VStack(alignment: .leading) {
-                        Text(b.title).lineLimit(1)
-                        Text(b.url).font(.caption).foregroundColor(.gray).lineLimit(1)
+                Section("谷歌同步") {
+                    Toggle("同步收藏夹与脚本", isOn: $store.googleSync.enabled)
+                    if store.googleSync.signedIn {
+                        Text(store.googleSync.accountEmail.isEmpty ? "已登录谷歌" : store.googleSync.accountEmail)
+                            .font(.caption).foregroundColor(.gray)
+                        Button(store.googleSync.busy ? "同步中…" : "立即同步") {
+                            Task { await store.googleSync.syncNow(store: store) }
+                        }.disabled(store.googleSync.busy || !store.googleSync.enabled)
+                        Button("退出谷歌账号", role: .destructive) { store.googleSync.signOut() }
+                    } else {
+                        TextField("Google OAuth iOS Client ID", text: $store.googleSync.clientID)
+                            .autocapitalization(.none).disableAutocorrection(true).font(.caption)
+                        Button("登录谷歌并同步") { store.googleSync.signIn(store: store) }
+                        Text("真同步需在 Google Cloud Console 建 iOS 类型 OAuth 客户端（Bundle ID: com.lulu.browser），把 Client ID 粘到上面一次。数据存 Drive 隐藏的 appDataFolder。")
+                            .font(.caption2).foregroundColor(.gray)
                     }
-                    .contentShape(Rectangle())
-                    .onTapGesture { store.navigate(b.url); dismiss() }
+                    Text(store.googleSync.status).font(.caption).foregroundColor(.orange)
                 }
-                .onDelete { store.data.bookmarks.remove(atOffsets: $0); store.save() }
+                Section("Chrome 收藏导入导出（免登录）") {
+                    Button("导入 Chrome 收藏 HTML / JSON") { showImport = true }
+                    Button("导出收藏 HTML") {
+                        exportDoc = BookmarkExportDoc(text: BookmarkIO.exportHTML(store.data.bookmarks))
+                    }
+                    if !message.isEmpty { Text(message).font(.caption).foregroundColor(.orange) }
+                }
+                Section("收藏夹（\(store.data.bookmarks.count)）") {
+                    ForEach(store.data.bookmarks) { b in
+                        VStack(alignment: .leading) {
+                            Text(b.title).lineLimit(1)
+                            Text((b.folder.map { $0 + " · " } ?? "") + b.url)
+                                .font(.caption).foregroundColor(.gray).lineLimit(1)
+                        }
+                        .contentShape(Rectangle())
+                        .onTapGesture { store.navigate(b.url); dismiss() }
+                    }
+                    .onDelete { store.data.bookmarks.remove(atOffsets: $0); store.save() }
+                }
             }
             .navigationTitle("收藏夹")
+            .fileImporter(isPresented: $showImport, allowedContentTypes: [.html, .json, .plainText]) { result in
+                guard case .success(let url) = result, url.startAccessingSecurityScopedResource(),
+                      let data = try? Data(contentsOf: url) else { return }
+                let imported = BookmarkIO.importAny(data)
+                url.stopAccessingSecurityScopedResource()
+                var added = 0
+                for b in imported where !store.data.bookmarks.contains(where: { $0.url == b.url }) {
+                    store.data.bookmarks.append(b); added += 1
+                }
+                store.save()
+                message = "导入完成：新增 \(added) 条（共解析 \(imported.count) 条）"
+            }
+            .fileExporter(isPresented: Binding(get: { exportDoc != nil }, set: { if !$0 { exportDoc = nil } }),
+                          document: exportDoc, contentType: .html,
+                          defaultFilename: "lulu-bookmarks.html") { _ in }
         }
+    }
+}
+
+struct BookmarkExportDoc: FileDocument {
+    static var readableContentTypes: [UTType] { [.html] }
+    var text: String
+    init(text: String) { self.text = text }
+    init(configuration: ReadConfiguration) throws {
+        text = String(data: configuration.file.regularFileContents ?? Data(), encoding: .utf8) ?? ""
+    }
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: Data(text.utf8))
     }
 }
 
