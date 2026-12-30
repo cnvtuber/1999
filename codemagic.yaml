@@ -14,7 +14,7 @@ workflows:
     scripts:
       - name: Generate project and build unsigned IPA
         script: |
-          cd lulu-browser-ios
+          set -eu && cd lulu-browser-ios
           command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
           xcodegen generate
           xcodebuild -project LuluBrowser.xcodeproj -scheme LuluBrowser -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
