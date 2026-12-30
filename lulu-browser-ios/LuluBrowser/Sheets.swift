@@ -5,31 +5,51 @@ struct TabsSheet: View {
     @EnvironmentObject var store: Store
     @Environment(\.dismiss) var dismiss
     @State var query = ""
-    @State var filterPrivate = false
+    // Chrome 式分页：普通 / 无痕各自一页，打开时落在当前标签所属分页
+    @State var showPrivate: Bool
+    init(initialPrivate: Bool = false) { _showPrivate = State(initialValue: initialPrivate) }
     let cols = [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)]
+    var normalCount: Int { store.data.tabs.filter { !$0.isPrivate }.count }
+    var privateCount: Int { store.data.tabs.filter { $0.isPrivate }.count }
+    var currentCount: Int { showPrivate ? privateCount : normalCount }
     var shown: [(Int, TabState)] {
         Array(store.data.tabs.enumerated()).filter { _, tab in
-            (!filterPrivate || tab.isPrivate) &&
+            tab.isPrivate == showPrivate &&
             (query.isEmpty || tab.title.localizedCaseInsensitiveContains(query) || tab.url.localizedCaseInsensitiveContains(query))
         }.map { ($0.offset, $0.element) }
     }
     var body: some View {
         NavigationView {
             VStack(spacing: 0) {
+                // 顶部普通/无痕分页切换，计数分开显示
+                HStack(spacing: 0) {
+                    pageTab(isPrivate: false, icon: "square.on.square",
+                            title: "普通", count: normalCount)
+                    pageTab(isPrivate: true, icon: "eyeglasses",
+                            title: "无痕", count: privateCount)
+                }
+                .padding(4)
+                .background(Color(.secondarySystemBackground))
+                .clipShape(Capsule())
+                .padding(.horizontal, 16).padding(.top, 10)
                 HStack(spacing: 10) {
                     HStack(spacing: 6) {
                         Image(systemName: "magnifyingglass").foregroundColor(.secondary)
-                        TextField("搜索标签页", text: $query).autocapitalization(.none)
+                        TextField(showPrivate ? "搜索无痕标签页" : "搜索标签页", text: $query)
+                            .autocapitalization(.none)
                     }.padding(.horizontal, 12).frame(height: 38)
                         .background(Color(.secondarySystemBackground)).clipShape(Capsule())
-                    Button { filterPrivate.toggle() } label: {
-                        Image(systemName: "eyeglasses")
-                            .foregroundColor(filterPrivate ? .white : .primary)
-                            .frame(width: 38, height: 38)
-                            .background(filterPrivate ? Theme.accent : Color(.secondarySystemBackground))
-                            .clipShape(Circle())
+                    if showPrivate {
+                        Label("无痕", systemImage: "eyeglasses")
+                            .font(.caption.bold()).foregroundColor(.white)
+                            .padding(.horizontal, 10).frame(height: 38)
+                            .background(Color.black).clipShape(Capsule())
+                            .overlay(Capsule().stroke(Color.white.opacity(0.35), lineWidth: 1))
                     }
                 }.padding(.horizontal, 16).padding(.vertical, 10)
+                if shown.isEmpty {
+                    emptyState
+                } else {
                 ScrollView {
                     LazyVGrid(columns: cols, spacing: 14) {
                         ForEach(shown, id: \.1.id) { i, tab in
@@ -42,6 +62,7 @@ struct TabsSheet: View {
                                     Button {
                                         // 关掉唯一标签：closeTab 已自动新建起始页，
                                         // 立即退出标签页界面直接进入，不停着等点选。
+                                        // 还有其他类型标签时留在本分页（显示空状态）。
                                         let wasOnlyTab = store.data.tabs.count == 1
                                         store.closeTab(i)
                                         if wasOnlyTab { dismiss() }
@@ -52,16 +73,29 @@ struct TabsSheet: View {
                                             .contentShape(Circle())
                                     }.buttonStyle(.borderless)
                                 }.padding(9)
-                                ZStack {
+                                ZStack(alignment: .bottomLeading) {
                                     if let d = store.snapshots[tab.id.uuidString], let img = UIImage(data: d) {
                                         Image(uiImage: img).resizable().scaledToFill()
                                     } else {
                                         Color(.secondarySystemBackground)
                                         VStack(spacing: 6) {
-                                            Image("OrangeLogo").resizable().scaledToFit().frame(width: 44, height: 44)
-                                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                                            if tab.isPrivate {
+                                                Image(systemName: "eyeglasses").font(.title)
+                                                    .foregroundColor(.secondary)
+                                            } else {
+                                                Image("OrangeLogo").resizable().scaledToFit().frame(width: 44, height: 44)
+                                                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                                            }
                                             Text(tab.isPrivate ? "无痕标签" : "新标签页").font(.caption2).foregroundColor(.secondary)
                                         }
+                                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    }
+                                    if tab.isPrivate {
+                                        Label("无痕", systemImage: "eyeglasses")
+                                            .font(.caption2.bold()).foregroundColor(.white)
+                                            .padding(.horizontal, 7).padding(.vertical, 3)
+                                            .background(Color.black.opacity(0.75)).clipShape(Capsule())
+                                            .padding(7)
                                     }
                                 }.frame(height: 150).clipped()
                                     .contentShape(Rectangle())
@@ -76,24 +110,80 @@ struct TabsSheet: View {
                         }
                     }.padding(16)
                 }
+                }
                 HStack {
                     Spacer()
-                    Button { store.newTab(isPrivate: filterPrivate); dismiss() } label: {
+                    // 新建按钮在对应分页建对应类型
+                    Button { store.newTab(isPrivate: showPrivate); dismiss() } label: {
                         Image(systemName: "plus").font(.title3.bold()).foregroundColor(.white)
-                            .frame(width: 48, height: 48).background(Theme.accent).clipShape(Circle())
-                            .shadow(color: Theme.accent.opacity(0.35), radius: 6, y: 3)
+                            .frame(width: 48, height: 48)
+                            .background(showPrivate ? Color.black : Theme.accent).clipShape(Circle())
+                            .overlay(Circle().stroke(Color.white.opacity(showPrivate ? 0.35 : 0), lineWidth: 1))
+                            .shadow(color: (showPrivate ? Color.black : Theme.accent).opacity(0.35), radius: 6, y: 3)
                     }
+                    .accessibilityLabel(showPrivate ? "新建无痕标签" : "新建标签")
                     Spacer()
                     Button("完成") { dismiss() }.font(.subheadline.bold()).foregroundColor(Theme.accent)
                         .frame(width: 60, alignment: .trailing)
                 }.padding(.horizontal, 16).padding(.vertical, 10)
                     .background(.ultraThinMaterial)
             }
-            .background(Theme.warm)
-            .navigationTitle("\(store.data.tabs.count) 个标签页")
+            // 无痕分页整页深色标识，普通分页跟随外观设置
+            .background(showPrivate ? Color(red: 0.07, green: 0.07, blue: 0.08) : Theme.warm)
+            .navigationTitle(showPrivate ? "无痕标签页（\(privateCount)）" : "\(normalCount) 个标签页")
             .navigationBarTitleDisplayMode(.inline)
         }
+        .preferredColorScheme(showPrivate ? .dark : nil)
+        .animation(.easeInOut(duration: 0.2), value: showPrivate)
+        .onChange(of: showPrivate) { _ in query = "" }
         .onAppear { store.captureSnapshot() }
+    }
+    func pageTab(isPrivate: Bool, icon: String, title: String, count: Int) -> some View {
+        let selected = showPrivate == isPrivate
+        return Button { showPrivate = isPrivate } label: {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                Text(title).font(.subheadline.bold())
+                Text("\(count)").font(.caption.bold())
+                    .padding(.horizontal, 7).padding(.vertical, 2)
+                    .background(selected ? Color.white.opacity(0.25) : Color(.tertiarySystemBackground))
+                    .clipShape(Capsule())
+            }
+            .foregroundColor(selected ? .white : .primary)
+            .frame(maxWidth: .infinity).frame(height: 38)
+            .background(selected ? (isPrivate ? Color.black : Theme.accent) : Color.clear)
+            .clipShape(Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(title)标签页 \(count) 个")
+    }
+    var emptyState: some View {
+        VStack(spacing: 12) {
+            Spacer()
+            Image(systemName: showPrivate ? "eyeglasses" : "square.on.square")
+                .font(.system(size: 44)).foregroundColor(.secondary)
+            Text(query.isEmpty
+                 ? (showPrivate ? "没有无痕标签页" : "没有普通标签页")
+                 : "没有找到匹配的标签页")
+                .font(.headline)
+            if showPrivate && query.isEmpty {
+                Text("无痕标签不记录历史，关闭后清除网站数据")
+                    .font(.caption).foregroundColor(.secondary)
+            }
+            if query.isEmpty {
+                Button { store.newTab(isPrivate: showPrivate); dismiss() } label: {
+                    Label(showPrivate ? "新建无痕标签" : "新建标签", systemImage: "plus")
+                        .font(.subheadline.bold()).foregroundColor(.white)
+                        .padding(.horizontal, 18).frame(height: 42)
+                        .background(showPrivate ? Color.black : Theme.accent).clipShape(Capsule())
+                        .overlay(Capsule().stroke(Color.white.opacity(showPrivate ? 0.35 : 0), lineWidth: 1))
+                }
+            }
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(24)
     }
 }
 
@@ -394,7 +484,7 @@ struct SettingsSheet: View {
                     if cleared { Text("已清除").font(.caption).foregroundColor(.green) }
                 }
                 Section("关于") {
-                    LabeledContent("橘子浏览器", value: "1.1.7 (11)")
+                    LabeledContent("橘子浏览器", value: "1.1.8 (12)")
                     LabeledContent("内核", value: "WebKit")
                     NavigationLink("隐私说明") {
                         ScrollView {

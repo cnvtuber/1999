@@ -112,7 +112,7 @@ struct BrowserView: View {
         .background(Color(.systemBackground))
         .sheet(item: $sheet) { kind in
             switch kind {
-            case .tabs: TabsSheet().environmentObject(store)
+            case .tabs: TabsSheet(initialPrivate: store.isPrivate).environmentObject(store)
             case .bookmarks: BookmarksSheet().environmentObject(store)
             case .scripts: ScriptsSheet().environmentObject(store)
             case .menu: MenuSheet(open: { sheet = $0 }).environmentObject(store)
@@ -254,9 +254,9 @@ struct BrowserView: View {
                 ZStack {
                     RoundedRectangle(cornerRadius: 6).stroke(Color.primary, lineWidth: 1.6)
                         .frame(width: 24, height: 24)
-                    Text("\(store.data.tabs.count)").font(.caption.bold()).foregroundColor(.primary)
+                    Text("\(store.data.tabs.filter { $0.isPrivate == store.isPrivate }.count)").font(.caption.bold()).foregroundColor(.primary)
                 }.frame(width: 52, height: 44).contentShape(Rectangle())
-            }.accessibilityLabel("标签页 \(store.data.tabs.count) 个")
+            }.accessibilityLabel("\(store.isPrivate ? "无痕" : "普通")标签页 \(store.data.tabs.filter { $0.isPrivate == store.isPrivate }.count) 个")
             Spacer()
             toolBtn("ellipsis", true) { sheet = .menu }
         }
@@ -384,7 +384,8 @@ struct NewTabPage: View {
             }
             .padding(.horizontal, 20)
         }
-        .background(Theme.warm)
+        .background(store.isPrivate ? Color(red: 0.07, green: 0.07, blue: 0.08) : Theme.warm)
+        .preferredColorScheme(store.isPrivate ? .dark : nil)
         .alert("添加快捷方式", isPresented: $showAdd) {
             TextField("名称", text: $newTitle)
             TextField("网址", text: $newURL).autocapitalization(.none)
