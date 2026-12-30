@@ -15,6 +15,7 @@ workflows:
       - name: Generate project and build unsigned IPA
         script: |
           set -eu && cd lulu-browser-ios
+          python3 make_icon.py
           command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
           xcodegen generate
           xcodebuild -project LuluBrowser.xcodeproj -scheme LuluBrowser -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
