@@ -386,7 +386,7 @@ struct SettingsSheet: View {
                     if cleared { Text("已清除").font(.caption).foregroundColor(.green) }
                 }
                 Section("关于") {
-                    LabeledContent("橘子浏览器", value: "1.1.1 (5)")
+                    LabeledContent("橘子浏览器", value: "1.1.3 (7)")
                     LabeledContent("内核", value: "WebKit")
                     NavigationLink("隐私说明") {
                         ScrollView {

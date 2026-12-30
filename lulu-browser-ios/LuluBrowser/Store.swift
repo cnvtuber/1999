@@ -66,6 +66,55 @@ enum SearchEngine: String, CaseIterable, Identifiable {
     }
     @Published var translateStatus = ""
     weak var webView: WKWebView?
+    // 已编译的扩展网络拦截规则（WKContentRuleList），key=扩展 id
+    var compiledRuleLists: [String: WKContentRuleList] = [:]
+    // 把已启用扩展的 DNR 翻译规则编译并挂到 WebView；开关/删除后重挂。
+    // 编译失败时二分丢弃坏规则，避免一条坏正则拖死整表。
+    func refreshContentRules() {
+        Task { @MainActor in
+            var lists: [WKContentRuleList] = []
+            for ext in data.extensions where ext.enabled && !ext.blockRulesJSON.isEmpty {
+                let key = ext.extID.isEmpty ? ext.id.uuidString : ext.extID
+                if let cached = compiledRuleLists[key] { lists.append(cached); continue }
+                if let list = await Self.compileRules(identifier: "orange-ext-" + key,
+                                                      json: ext.blockRulesJSON) {
+                    compiledRuleLists[key] = list; lists.append(list)
+                }
+            }
+            guard let cc = webView?.configuration.userContentController else { return }
+            cc.removeAllContentRuleLists()
+            for l in lists { cc.add(l) }
+        }
+    }
+    static func compileRules(identifier: String, json: String) async -> WKContentRuleList? {
+        let store = WKContentRuleListStore.default()!
+        if let list = try? await store.compileContentRuleList(forIdentifier: identifier,
+                                                               encodedContentRuleList: json) {
+            return list
+        }
+        // 整表编译失败：拆半递归，丢掉坏规则保留其余
+        guard let arr = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [Any],
+              arr.count > 1 else { return nil }
+        var kept: [Any] = []
+        func collect(_ part: [Any]) async {
+            guard !part.isEmpty,
+                  let d = try? JSONSerialization.data(withJSONObject: part),
+                  let j = String(data: d, encoding: .utf8) else { return }
+            if (try? await store.compileContentRuleList(forIdentifier: identifier + "-probe",
+                                                         encodedContentRuleList: j)) != nil {
+                kept += part; return
+            }
+            if part.count == 1 { return }
+            let mid = part.count / 2
+            await collect(Array(part[..<mid])); await collect(Array(part[mid...]))
+        }
+        await collect(arr)
+        guard !kept.isEmpty,
+              let d = try? JSONSerialization.data(withJSONObject: kept),
+              let j = String(data: d, encoding: .utf8) else { return nil }
+        return try? await store.compileContentRuleList(forIdentifier: identifier,
+                                                       encodedContentRuleList: j)
+    }
     private var cancellables: Set<AnyCancellable> = []
     private var file: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("lulu.json")
@@ -109,6 +158,7 @@ enum SearchEngine: String, CaseIterable, Identifiable {
     // 扩展/脚本安装、开关、删除后立即重注入并刷新当前页（旧版只在地址栏跳转时注入，刷新不生效）
     func refreshInjections() {
         save()
+        refreshContentRules()
         guard let wv = webView else { return }
         ScriptEngine.installAll(into: wv, store: self)
         if let u = wv.url, u.scheme == "http" || u.scheme == "https" { wv.reload() }

@@ -15,6 +15,9 @@ struct BrowserExtension: Codable, Identifiable {
     var popupHTML: String = ""
     var runAt: String = "document_end"
     var excludeMatches: [String] = []
+    // declarativeNetRequest 静态规则翻译成的 WKContentRuleList JSON（去广告扩展核心）
+    var blockRulesJSON: String = ""
+    var blockRuleCount: Int = 0
     init(id: UUID = UUID(), extID: String = "", name: String, desc: String = "", version: String = "1.0",
          enabled: Bool = true, matches: [String] = ["*://*/*"], category: String = "工具",
          icon: String = "puzzlepiece.extension.fill", contentJS: String = "", popupHTML: String = "",
@@ -39,6 +42,8 @@ struct BrowserExtension: Codable, Identifiable {
         popupHTML = try c.decodeIfPresent(String.self, forKey: .popupHTML) ?? ""
         runAt = try c.decodeIfPresent(String.self, forKey: .runAt) ?? "document_end"
         excludeMatches = try c.decodeIfPresent([String].self, forKey: .excludeMatches) ?? []
+        blockRulesJSON = try c.decodeIfPresent(String.self, forKey: .blockRulesJSON) ?? ""
+        blockRuleCount = try c.decodeIfPresent(Int.self, forKey: .blockRuleCount) ?? 0
     }
 }
 
@@ -192,7 +197,14 @@ enum ExtensionInstaller {
             }
             ext.popupHTML = html
         }
-        if ext.contentJS.isEmpty && ext.popupHTML.isEmpty {
+        // declarativeNetRequest 静态规则集（uBlock Origin Lite / AdGuard MV3 核心）
+        // 翻译为 WKContentRuleList 真拦截；service worker 动态规则与 webRequest 同步拦截 iOS 无等价 API，做不到。
+        let dnr = DNRTranslator.translate(files: files, prefix: prefix, manifest: m)
+        ext.blockRulesJSON = dnr.json
+        ext.blockRuleCount = dnr.count
+        if dnr.count > 0 {
+            ext.desc += "（已启用网络拦截规则 \(dnr.count) 条" + (dnr.skipped > 0 ? "，\(dnr.skipped) 条重定向/改头规则不支持已跳过" : "") + "）"
+        } else if ext.contentJS.isEmpty && ext.popupHTML.isEmpty {
             ext.desc += "（此扩展主要依赖后台脚本，兼容层暂不支持其核心功能）"
         }
         return ext
@@ -239,10 +251,149 @@ enum ExtensionInstaller {
           chrome.i18n={getMessage:function(k){return k;}};
           chrome.storage.onChanged={addListener:function(){}};
           chrome.tabs.create=function(o){location.href=o.url;};
-          chrome.action={onClicked:{addListener:function(){}},setBadgeText:function(){}};
+          chrome.action={onClicked:{addListener:function(){}},setBadgeText:function(){},setIcon:function(){}};
           chrome.browserAction=chrome.action;
+          // MV3 去广告扩展常用 API 兼容桩：静态 DNR 规则已由原生层翻译拦截，
+          // 动态规则/service worker/webRequest 同步拦截在 iOS 无等价能力，仅保证不崩。
+          chrome.declarativeNetRequest={
+            updateDynamicRules:function(o,cb){cb&&cb();return Promise.resolve();},
+            getDynamicRules:function(cb){cb&&cb([]);return Promise.resolve([]);},
+            updateSessionRules:function(o,cb){cb&&cb();return Promise.resolve();},
+            getSessionRules:function(cb){cb&&cb([]);return Promise.resolve([]);},
+            updateEnabledRulesets:function(o,cb){cb&&cb();return Promise.resolve();},
+            getEnabledRulesets:function(cb){cb&&cb([]);return Promise.resolve([]);},
+            getAvailableStaticRuleCount:function(cb){cb&&cb(0);return Promise.resolve(0);},
+            onRuleMatchedDebug:{addListener:function(){}},
+            MAX_NUMBER_OF_DYNAMIC_AND_SESSION_RULES:5000};
+          chrome.scripting={registerContentScripts:function(o,cb){cb&&cb();return Promise.resolve();},
+            unregisterContentScripts:function(o,cb){cb&&cb();return Promise.resolve();},
+            getRegisteredContentScripts:function(o,cb){cb&&cb([]);return Promise.resolve([]);},
+            executeScript:function(o,cb){cb&&cb([]);return Promise.resolve([]);},
+            insertCSS:function(o,cb){cb&&cb();return Promise.resolve();},
+            removeCSS:function(o,cb){cb&&cb();return Promise.resolve();}};
+          chrome.webRequest={onBeforeRequest:{addListener:function(){}},onHeadersReceived:{addListener:function(){}},
+            onBeforeSendHeaders:{addListener:function(){}},onCompleted:{addListener:function(){}}};
+          chrome.webNavigation={onCommitted:{addListener:function(){}},onCompleted:{addListener:function(){}}};
+          chrome.cookies={getAll:function(o,cb){cb&&cb([]);return Promise.resolve([]);},
+            remove:function(o,cb){cb&&cb();return Promise.resolve();}};
+          chrome.alarms={create:function(){},onAlarm:{addListener:function(){}}};
+          chrome.contextMenus={create:function(){},onClicked:{addListener:function(){}}};
+          chrome.permissions={contains:function(o,cb){cb&&cb(true);return Promise.resolve(true);},
+            request:function(o,cb){cb&&cb(true);return Promise.resolve(true);},
+            getAll:function(cb){var r={permissions:[],origins:['<all_urls>']};cb&&cb(r);return Promise.resolve(r);}};
         })();
         """
+    }
+}
+
+
+// MARK: - declarativeNetRequest -> WKContentRuleList 翻译
+// uBlock Origin Lite / AdGuard 等 MV3 去广告扩展的核心是 manifest 里
+// declarative_net_request.rule_resources 指向的静态规则 JSON。
+// WebKit 的 WKContentRuleList 是等价的原生拦截引擎，这里逐条翻译。
+// 做不到的：service worker 运行时动态规则、webRequest 同步拦截、
+// redirect/modifyHeaders 动作（WK 无等价动作，跳过并计数）。
+enum DNRTranslator {
+    static func translate(files: [String: Data], prefix: String, manifest m: [String: Any])
+        -> (json: String, count: Int, skipped: Int) {
+        guard let dnr = m["declarative_net_request"] as? [String: Any],
+              let resources = dnr["rule_resources"] as? [[String: Any]] else { return ("", 0, 0) }
+        var raw: [[String: Any]] = []
+        for r in resources {
+            if let en = r["enabled"] as? Bool, !en { continue }
+            guard let path = r["path"] as? String,
+                  let d = files[prefix + path] ?? files[path],
+                  let arr = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] else { continue }
+            raw += arr
+        }
+        // DNR 优先级高者胜；WK 按顺序执行、ignore-previous-rules 取消前面的，
+        // 所以按 priority 升序排，让高优先级 allow 排在 block 后面生效。
+        raw.sort { (($0["priority"] as? Int) ?? 1) < (($1["priority"] as? Int) ?? 1) }
+        var out: [[String: Any]] = []
+        var skipped = 0
+        for rule in raw {
+            if out.count >= 60000 { skipped += 1; continue }
+            guard let action = rule["action"] as? [String: Any],
+                  let type = action["type"] as? String,
+                  let cond = rule["condition"] as? [String: Any] else { skipped += 1; continue }
+            let wkAction: String
+            switch type {
+            case "block": wkAction = "block"
+            case "allow", "allowAllRequests": wkAction = "ignore-previous-rules"
+            default: skipped += 1; continue // redirect / modifyHeaders / upgradeScheme
+            }
+            guard let filter = urlFilter(cond) else { skipped += 1; continue }
+            var trigger: [String: Any] = ["url-filter": filter, "url-filter-is-case-sensitive": false]
+            if let types = cond["resourceTypes"] as? [String] {
+                let mapped = Array(Set(types.compactMap(mapResourceType)))
+                if !mapped.isEmpty { trigger["resource-type"] = mapped }
+            }
+            if let dt = cond["domainType"] as? String {
+                trigger["load-type"] = [dt == "thirdParty" ? "third-party" : "first-party"]
+            }
+            if let inc = cond["initiatorDomains"] as? [String], !inc.isEmpty {
+                trigger["if-domain"] = inc.map { "*" + $0 }
+            }
+            if let exc = cond["excludedInitiatorDomains"] as? [String], !exc.isEmpty {
+                trigger["unless-domain"] = exc.map { "*" + $0 }
+            }
+            out.append(["trigger": trigger, "action": ["type": wkAction]])
+        }
+        guard !out.isEmpty,
+              let d = try? JSONSerialization.data(withJSONObject: out),
+              let json = String(data: d, encoding: .utf8) else { return ("", 0, skipped) }
+        return (json, out.count, skipped)
+    }
+    static func mapResourceType(_ t: String) -> String? {
+        switch t {
+        case "main_frame", "sub_frame": return "document"
+        case "stylesheet": return "style-sheet"
+        case "script": return "script"
+        case "image": return "image"
+        case "font": return "font"
+        case "media": return "media"
+        case "xmlhttprequest", "websocket", "other", "object", "csp_report": return "raw"
+        case "ping": return "ping"
+        case "popup": return "popup"
+        case "svg": return "svg-document"
+        default: return nil
+        }
+    }
+    // DNR urlFilter 语法 -> 正则：||域名^ / |开头 / 结尾| / * 通配 / ^ 分隔符
+    static func urlFilter(_ cond: [String: Any]) -> String? {
+        if let re = cond["regexFilter"] as? String, !re.isEmpty {
+            // WKContentRuleList 只支持简单正则，含反向引用/环视的丢弃
+            if re.contains("(?") || re.contains("\\1") { return nil }
+            return re
+        }
+        if let domains = cond["requestDomains"] as? [String], !domains.isEmpty {
+            let alts = domains.map { escapeRegex($0) }.joined(separator: "|")
+            return "^https?://([^/]*\\.)?(" + alts + ")([:/?#]|$)"
+        }
+        guard var f = cond["urlFilter"] as? String, !f.isEmpty else { return nil }
+        var prefix = ""
+        var suffix = ""
+        if f.hasPrefix("||") { prefix = "^https?://([^/]*\\.)?"; f = String(f.dropFirst(2)) }
+        else if f.hasPrefix("|") { prefix = "^"; f = String(f.dropFirst()) }
+        if f.hasSuffix("|") { suffix = "$"; f = String(f.dropLast()) }
+        var body = ""
+        for ch in f {
+            switch ch {
+            case "*": body += ".*"
+            case "^": body += "([^a-zA-Z0-9_.%-]|$)"
+            case ".", "+", "?", "(", ")", "[", "]", "{", "}", "|", "$", "\\":
+                body += "\\" + String(ch)
+            default: body += String(ch)
+            }
+        }
+        return prefix + body + suffix
+    }
+    static func escapeRegex(_ s: String) -> String {
+        var out = ""
+        for ch in s {
+            if ".+?^$()[]{}|\\*".contains(ch) { out += "\\" + String(ch) } else { out += String(ch) }
+        }
+        return out
     }
 }
 
@@ -256,7 +407,7 @@ enum MarketCatalog {
             BrowserExtension(extID: "dark", name: "夜间模式", desc: "网页深色模式", category: "外观", icon: "moon.fill",
                 contentJS: "var s=document.createElement('style');s.textContent='html{filter:invert(0.92) hue-rotate(180deg);background:#111}img,video{filter:invert(1) hue-rotate(180deg)}';document.head.appendChild(s);")
         },
-        MarketItem(id: "adhide", name: "广告净化", desc: "隐藏常见广告横幅与弹窗元素", category: "工具", icon: "shield.fill") {
+        MarketItem(id: "adhide", name: "广告净化", desc: "隐藏广告元素；真拦截请从 Chrome 应用店装 uBlock Origin Lite / AdGuard，兼容层会翻译其规则真拦", category: "工具", icon: "shield.fill") {
             BrowserExtension(extID: "adhide", name: "广告净化", desc: "隐藏广告元素", category: "工具", icon: "shield.fill",
                 contentJS: "var s=document.createElement('style');s.textContent='[class*=ad-],[id*=ad-],[class*=banner-ad],ins.adsbygoogle{display:none!important}';document.head.appendChild(s);")
         },
@@ -341,7 +492,7 @@ struct ExtensionsSheet: View {
                             Image(systemName: ext.icon).foregroundColor(Theme.accent)
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(ext.name).lineLimit(1)
-                                Text(ext.desc.isEmpty ? "v\(ext.version)" : ext.desc)
+                                Text(ext.blockRuleCount > 0 ? "网络拦截规则 \(ext.blockRuleCount) 条 · v\(ext.version)" : (ext.desc.isEmpty ? "v\(ext.version)" : ext.desc))
                                     .font(.caption).foregroundColor(.secondary).lineLimit(1)
                             }
                             Spacer()

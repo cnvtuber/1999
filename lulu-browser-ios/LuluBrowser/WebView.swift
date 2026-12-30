@@ -21,6 +21,7 @@ struct WebView: UIViewRepresentable {
         wv.scrollView.refreshControl = refresh
         context.coordinator.observe(wv)
         store.webView = wv
+        store.refreshContentRules()
         store.applyUA()
         if let u = store.activeURL { store.load(u) }
         return wv
