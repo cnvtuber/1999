@@ -73,6 +73,12 @@ enum SearchEngine: String, CaseIterable, Identifiable {
     @Published var extInstalling = false
     // iOS 18.4+ WKWebExtension 真跑的扩展 packageDir 集合；命中的扩展不再走兼容层注入/DNR 翻译，避免双跑
     @Published var nativeExtKeys: Set<String> = []
+    @Published var nativeLoadErrors: [String: String] = [:]
+    // 兼容层规则已编译并挂载的扩展 key（extID 或 uuid），列表状态明示用
+    @Published var compiledRuleKeys: Set<String> = []
+    @Published var extMigrationMessage = ""
+    private var appliedRulesSignature = ""
+    private var migrationStarted = false
     var webExtHost: AnyObject?
     func syncNativeExtensions() {
         if #available(iOS 18.4, *) {
@@ -115,7 +121,10 @@ enum SearchEngine: String, CaseIterable, Identifiable {
         if #available(iOS 18.4, *), let host = webExtHost as? OrangeWebExtensionHost {
             host.didOpenTab(tab.id); host.didActivateTab(tab.id)
         }
-        applyUA(); refreshContentRules()
+        applyUA()
+        // 新建常驻 WebView 先同步挂已编译规则，再 load，避免首屏广告漏拦
+        attachCompiledRules(to: wv)
+        refreshContentRules()
         objectWillChange.send()
         return wv
     }
@@ -130,25 +139,73 @@ enum SearchEngine: String, CaseIterable, Identifiable {
         // 删除的扩展清掉编译缓存，避免残留规则与内存占用
         let liveKeys = Set(data.extensions.map { $0.extID.isEmpty ? $0.id.uuidString : $0.extID })
         compiledRuleLists = compiledRuleLists.filter { liveKeys.contains($0.key) }
-        let exts = data.extensions.filter { $0.enabled && !$0.blockRulesJSON.isEmpty && !nativeExtKeys.contains($0.packageDir) }
+let exts = data.extensions.filter { $0.enabled && !$0.blockRulesJSON.isEmpty && !nativeExtKeys.contains($0.packageDir) }
+        let signature = exts.map { ($0.extID.isEmpty ? $0.id.uuidString : $0.extID) + ":" + String($0.blockRuleCount) }
+            .sorted().joined(separator: ",")
         rulesTask = Task { @MainActor in
             var lists: [WKContentRuleList] = []
+            var doneKeys: Set<String> = []
             for ext in exts {
                 if Task.isCancelled || gen != rulesGeneration { return }
                 let key = ext.extID.isEmpty ? ext.id.uuidString : ext.extID
-                if let cached = compiledRuleLists[key] { lists.append(cached); continue }
-                if let list = await Self.compileRules(identifier: "orange-ext-" + key,
+                if let cached = compiledRuleLists[key] { lists.append(cached); doneKeys.insert(key); continue }
+                // identifier 带规则内容哈希，避免 WKContentRuleListStore 按旧 identifier 返回过期规则表
+                var hash: UInt64 = 1469598103934665603
+                for b in ext.blockRulesJSON.utf8 { hash = (hash ^ UInt64(b)) &* 1099511628211 }
+                if let list = await Self.compileRules(identifier: "orange-ext-" + key + "-" + String(hash, radix: 16),
                                                       json: ext.blockRulesJSON) {
                     if Task.isCancelled || gen != rulesGeneration { return }
-                    compiledRuleLists[key] = list; lists.append(list)
+                    compiledRuleLists[key] = list; lists.append(list); doneKeys.insert(key)
                 }
             }
             guard gen == rulesGeneration else { return }
+            compiledRuleKeys = doneKeys
             for wv in tabWebViews.values {
                 let cc = wv.configuration.userContentController
                 cc.removeAllContentRuleLists()
                 for l in lists { cc.add(l) }
             }
+            // 规则是异步编译的，首屏可能在挂载前已加载完：规则集合变化时刷新当前页一次让拦截真生效
+            if signature != appliedRulesSignature {
+                appliedRulesSignature = signature
+                if !lists.isEmpty, let wv = webView, let u = wv.url,
+                   u.scheme == "http" || u.scheme == "https", !wv.isLoading {
+                    wv.reload()
+                }
+            }
+        }
+    }
+    func attachCompiledRules(to wv: WKWebView) {
+        let cc = wv.configuration.userContentController
+        cc.removeAllContentRuleLists()
+        for ext in data.extensions where ext.enabled && !nativeExtKeys.contains(ext.packageDir) {
+            let key = ext.extID.isEmpty ? ext.id.uuidString : ext.extID
+            if let list = compiledRuleLists[key] { cc.add(list) }
+        }
+    }
+    // 旧版已装扩展迁移：packageDir 为空（没落盘包，系统框架跑不了）或没翻译出规则的，
+    // 按 extID 自动重装一次（每扩展每版本只试一次，避免每次启动重复下载大包）。
+    func migrateOldExtensions() {
+        guard !migrationStarted else { return }
+        migrationStarted = true
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1"
+        var attempted = Set(UserDefaults.standard.stringArray(forKey: "extMigrationAttempted") ?? [])
+        let storeID = { (id: String) in id.count == 32 && id.allSatisfy { ("a"..."p").contains($0) } }
+        let stale = data.extensions.filter { ext in
+            ext.enabled && storeID(ext.extID) && !attempted.contains(ext.extID + "@" + version)
+                && (ExtensionInstaller.packageURL(ext.packageDir) == nil
+                    || (ext.blockRulesJSON.isEmpty && ext.contentJS.isEmpty))
+        }
+        guard !stale.isEmpty else { return }
+        Task { @MainActor in
+            for ext in stale {
+                extMigrationMessage = "正在自动迁移旧扩展：\(ext.name)…"
+                attempted.insert(ext.extID + "@" + version)
+                UserDefaults.standard.set(Array(attempted), forKey: "extMigrationAttempted")
+                await installExtensionFromStore(id: ext.extID)
+            }
+            extMigrationMessage = extInstallMessage
+            refreshInjections()
         }
     }
     static func compileRules(identifier: String, json: String) async -> WKContentRuleList? {
@@ -187,8 +244,10 @@ enum SearchEngine: String, CaseIterable, Identifiable {
     init() {
         googleSync.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
         if let d = try? Data(contentsOf: file), let p = try? JSONDecoder().decode(Persisted.self, from: d) { data = p }
-        address = displayAddress
+address = displayAddress
         syncNativeExtensions()
+        refreshContentRules()
+        migrateOldExtensions()
     }
     func load() {
         if let d = try? Data(contentsOf: file), let p = try? JSONDecoder().decode(Persisted.self, from: d) { data = p }
@@ -229,7 +288,10 @@ enum SearchEngine: String, CaseIterable, Identifiable {
             let looksURL = !t.contains(" ") && (t.contains(".") || t.hasPrefix("localhost"))
             t = looksURL ? "https://" + t : searchEngine.url(t)
         }
-        guard let url = URL(string: t.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? t) else { return }
+        // 只编码一次：搜索词在 SearchEngine.url 里已编码，这里若再全量编码会把 % 变 %25 双重编码（汉字变 %E6%BD%98 乱码）。
+        // 保留已有的 % 转义，只编码裸汉字/空格等非法字符；地址栏直输中文网址同样只编码一次。
+        let allowed = CharacterSet.urlQueryAllowed.union(CharacterSet(charactersIn: "%"))
+        guard let url = URL(string: t.addingPercentEncoding(withAllowedCharacters: allowed) ?? t) else { return }
         if url.path.lowercased().hasSuffix(".m3u8") { playingURL = url; return }
         if data.tabs.indices.contains(data.activeTab) { data.tabs[data.activeTab].url = t }
         address = url.host ?? t; save(); load(url)

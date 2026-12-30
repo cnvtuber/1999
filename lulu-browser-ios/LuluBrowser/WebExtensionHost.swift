@@ -17,6 +17,7 @@ final class OrangeWebExtensionHost: NSObject, WKWebExtensionControllerDelegate {
     private var tabAdapters: [UUID: OrangeExtTab] = [:]
     private lazy var windowAdapter = OrangeExtWindow(host: self)
     private(set) var loadErrors: [String: String] = [:]
+    private var loadingKeys: Set<String> = []
 
     override init() {
         let configuration = WKWebExtensionController.Configuration(
@@ -48,13 +49,16 @@ final class OrangeWebExtensionHost: NSObject, WKWebExtensionControllerDelegate {
         for key in Array(contexts.keys) where !wantedKeys.contains(key) {
             if let ctx = contexts.removeValue(forKey: key) { try? controller.unload(ctx) }
         }
-        for ext in wanted where contexts[ext.packageDir] == nil {
+for ext in wanted where contexts[ext.packageDir] == nil && !loadingKeys.contains(ext.packageDir) {
+            loadingKeys.insert(ext.packageDir)
             Task { @MainActor in await self.load(ext) }
         }
         store.nativeExtKeys = loadedKeys
+        store.nativeLoadErrors = loadErrors
     }
 
-    private func load(_ ext: BrowserExtension) async {
+private func load(_ ext: BrowserExtension) async {
+        defer { loadingKeys.remove(ext.packageDir) }
         guard contexts[ext.packageDir] == nil,
               let url = ExtensionInstaller.packageURL(ext.packageDir) else { return }
         do {
@@ -69,17 +73,28 @@ final class OrangeWebExtensionHost: NSObject, WKWebExtensionControllerDelegate {
             for permission in webExtension.requestedPermissions {
                 context.setPermissionStatus(.grantedExplicitly, for: permission)
             }
-            for pattern in webExtension.allRequestedMatchPatterns {
+for pattern in webExtension.allRequestedMatchPatterns {
+                context.setPermissionStatus(.grantedExplicitly, for: pattern)
+            }
+            // 可选权限/可选站点匹配也一并授予（用户主动安装），否则 AdGuard 等运行时申请不到权限等于没装
+            for permission in webExtension.optionalPermissions {
+                context.setPermissionStatus(.grantedExplicitly, for: permission)
+            }
+            for pattern in webExtension.optionalPermissionMatchPatterns {
                 context.setPermissionStatus(.grantedExplicitly, for: pattern)
             }
             try controller.load(context)
-            contexts[ext.packageDir] = context
+contexts[ext.packageDir] = context
             loadErrors[ext.packageDir] = nil
             store.nativeExtKeys = loadedKeys
+            store.nativeLoadErrors = loadErrors
             store.refreshInjections()
         } catch {
+            // 系统框架加载失败：明示原因并回落兼容层（规则+注入），不能静默没效果
             loadErrors[ext.packageDir] = error.localizedDescription
             store?.nativeExtKeys = loadedKeys
+            store?.nativeLoadErrors = loadErrors
+            store?.refreshInjections()
         }
     }
 
@@ -160,8 +175,12 @@ final class OrangeWebExtensionHost: NSObject, WKWebExtensionControllerDelegate {
                                 presentActionPopup action: WKWebExtension.Action,
                                 for context: WKWebExtensionContext,
                                 completionHandler: @escaping ((any Error)?) -> Void) {
-        guard let popup = action.popupWebView else { return completionHandler(nil) }
+guard let popup = action.popupWebView else {
+            return completionHandler(NSError(domain: "OrangeBrowser", code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "扩展没有可显示的弹窗"]))
+        }
         let vc = UIViewController()
+        vc.preferredContentSize = CGSize(width: 390, height: 560)
         vc.view.backgroundColor = .systemBackground
         popup.translatesAutoresizingMaskIntoConstraints = false
         vc.view.addSubview(popup)

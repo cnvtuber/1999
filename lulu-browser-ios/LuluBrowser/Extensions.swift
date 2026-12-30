@@ -256,6 +256,14 @@ enum ExtensionInstaller {
             .appendingPathComponent(dirName, isDirectory: true)
         return FileManager.default.fileExists(atPath: url.appendingPathComponent("manifest.json").path) ? url : nil
     }
+// 落盘包 manifest 里读弹窗路径（action/browser_action.default_popup）
+    static func popupPath(in dir: URL) -> String? {
+        guard let d = FileManager.default.contents(atPath: dir.appendingPathComponent("manifest.json").path),
+              let m = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { return nil }
+        let action = (m["action"] as? [String: Any]) ?? (m["browser_action"] as? [String: Any])
+        guard let pop = action?["default_popup"] as? String, !pop.isEmpty else { return nil }
+        return normalizePath(pop)
+    }
     static func removePackage(_ dirName: String) {
         guard !dirName.isEmpty else { return }
         let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -709,7 +717,27 @@ struct ExtensionsSheet: View {
     @State var showImport = false
     @State var pasteID = ""
     @State var popupExt: BrowserExtension?
-    let cats = ["全部", "工具", "外观", "阅读"]
+let cats = ["全部", "工具", "外观", "阅读"]
+    func extStatus(_ ext: BrowserExtension) -> String {
+        if !ext.enabled { return "已关闭 · v\(ext.version)" }
+        if store.nativeExtKeys.contains(ext.packageDir) && !ext.packageDir.isEmpty {
+            return "系统框架真跑 · v\(ext.version)"
+        }
+        if let err = store.nativeLoadErrors[ext.packageDir], !err.isEmpty {
+            return "系统框架加载失败（\(err)），已回落兼容层"
+                + (ext.blockRuleCount > 0 ? " · 拦截规则 \(ext.blockRuleCount) 条" : "")
+        }
+        let key = ext.extID.isEmpty ? ext.id.uuidString : ext.extID
+        if ext.blockRuleCount > 0 {
+            return store.compiledRuleKeys.contains(key)
+                ? "兼容层拦截规则 \(ext.blockRuleCount) 条 · 已挂载"
+                : "兼容层拦截规则 \(ext.blockRuleCount) 条 · 编译挂载中…"
+        }
+        if ExtensionInstaller.packageURL(ext.packageDir) == nil && ext.extID.count == 32 {
+            return "旧扩展待自动迁移重装…"
+        }
+        return ext.desc.isEmpty ? "v\(ext.version)" : ext.desc
+    }
     var body: some View {
         NavigationView {
             List {
@@ -740,8 +768,11 @@ struct ExtensionsSheet: View {
                     Text("示例（uBlock Origin Lite）：https://chromewebstore.google.com/detail/ddkjiahejlhfcafbddmgiahcphecmpfh")
                         .font(.caption2).foregroundColor(.secondary)
                     if !message.isEmpty { Text(message).font(.caption).foregroundColor(Theme.accent) }
-                    if !store.extInstallMessage.isEmpty {
+if !store.extInstallMessage.isEmpty {
                         Text(store.extInstallMessage).font(.caption).foregroundColor(Theme.accent)
+                    }
+                    if !store.extMigrationMessage.isEmpty {
+                        Text(store.extMigrationMessage).font(.caption).foregroundColor(Theme.accent)
                     }
                 }
                 Section("精选扩展") {
@@ -779,12 +810,10 @@ struct ExtensionsSheet: View {
                             Image(systemName: ext.icon).foregroundColor(Theme.accent)
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(ext.name).lineLimit(1)
-                                Text(store.nativeExtKeys.contains(ext.packageDir) ? "系统框架真跑 · v\(ext.version)"
-                                     : (ext.blockRuleCount > 0 ? "网络拦截规则 \(ext.blockRuleCount) 条 · v\(ext.version)" : (ext.desc.isEmpty ? "v\(ext.version)" : ext.desc)))
-                                    .font(.caption).foregroundColor(.secondary).lineLimit(1)
+Text(extStatus(ext)).font(.caption).foregroundColor(.secondary).lineLimit(2)
                             }
                             Spacer()
-                            if !ext.popupHTML.isEmpty {
+if !ext.popupHTML.isEmpty || ExtensionInstaller.packageURL(ext.packageDir) != nil {
                                 Button("打开") { popupExt = ext }.font(.caption)
                             }
                             Toggle("", isOn: Binding(
@@ -852,25 +881,82 @@ struct ExtensionsSheet: View {
 
 struct ExtensionPopup: View {
     var ext: BrowserExtension
+    @State var reloadToken = 0
+    @State var blank = false
     var body: some View {
         NavigationView {
-            PopupWebView(html: ext.popupHTML, extID: ext.extID)
-                .navigationTitle(ext.name)
-                .navigationBarTitleDisplayMode(.inline)
+            ZStack {
+                PopupWebView(ext: ext, reloadToken: reloadToken, blank: $blank)
+                if blank {
+                    VStack(spacing: 12) {
+                        Image(systemName: "puzzlepiece.extension").font(.largeTitle).foregroundColor(.orange)
+                        Text("扩展弹窗没渲染出来").font(.headline)
+                        Text("可能是弹窗依赖后台脚本通信。拦截规则不受影响，仍在后台生效；可点重载再试，或删掉后从商店重装一次。")
+                            .font(.caption).foregroundColor(.secondary).multilineTextAlignment(.center)
+                        Button("重新加载") { blank = false; reloadToken += 1 }
+                            .buttonStyle(.borderedProminent).tint(Theme.accent)
+                    }.padding(24)
+                }
+            }
+            .navigationTitle(ext.name)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("重载") { blank = false; reloadToken += 1 } }
         }
     }
 }
+// 弹窗优先从落盘包按文件加载（相对 js/css/图片/字体全能找到，旧版内联 HTML 且 baseURL=nil，
+// AdGuard 这类多文件弹窗打开就是空白）；无落盘包才用内联 HTML 兜底。
 struct PopupWebView: UIViewRepresentable {
-    var html: String; var extID: String
+    var ext: BrowserExtension
+    var reloadToken: Int
+    @Binding var blank: Bool
+    func makeCoordinator() -> Coord { Coord(blank: $blank) }
+    final class Coord: NSObject, WKNavigationDelegate {
+        @Binding var blank: Bool
+        var lastToken = 0
+        init(blank: Binding<Bool>) { _blank = blank }
+        func webView(_ wv: WKWebView, didFinish navigation: WKNavigation!) {
+            // 给弹窗 JS 一点渲染时间，再检测是否空白
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak wv] in
+                wv?.evaluateJavaScript(
+                    "(document.body?document.body.innerText.trim().length:0)+':'+(document.body?document.body.querySelectorAll('*').length:0)"
+                ) { r, _ in
+                    let parts = (r as? String ?? "0:0").split(separator: ":").compactMap { Int($0) }
+                    if parts.count == 2, parts[0] == 0, parts[1] < 3 { self.blank = true }
+                }
+            }
+        }
+        func webView(_ wv: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { blank = true }
+        func webView(_ wv: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { blank = true }
+    }
     func makeUIView(context: Context) -> WKWebView {
-        let wv = WKWebView()
-        let shim = "<script>\(ExtensionInstaller.chromeShim(extID: extID))</script>"
-        wv.loadHTMLString(shim + html, baseURL: nil)
+        let cfg = WKWebViewConfiguration()
+        cfg.userContentController.addUserScript(WKUserScript(
+            source: ExtensionInstaller.chromeShim(extID: ext.extID),
+            injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        let wv = WKWebView(frame: .zero, configuration: cfg)
+        wv.navigationDelegate = context.coordinator
+        wv.isOpaque = false
+        load(wv)
         return wv
     }
-    func updateUIView(_ wv: WKWebView, context: Context) {}
+    func updateUIView(_ wv: WKWebView, context: Context) {
+        if context.coordinator.lastToken != reloadToken {
+            context.coordinator.lastToken = reloadToken
+            load(wv)
+        }
+    }
+    func load(_ wv: WKWebView) {
+        if let dir = ExtensionInstaller.packageURL(ext.packageDir),
+           let pop = ExtensionInstaller.popupPath(in: dir) {
+            wv.loadFileURL(dir.appendingPathComponent(pop), allowingReadAccessTo: dir)
+        } else if !ext.popupHTML.isEmpty {
+            wv.loadHTMLString(ext.popupHTML, baseURL: nil)
+        } else {
+            DispatchQueue.main.async { blank = true }
+        }
+    }
 }
-
 
 // 带进度的下载器：大包（AdGuard 等）显示百分比，不再无限「安装中」
 final class ExtDownloader: NSObject, URLSessionDownloadDelegate {
