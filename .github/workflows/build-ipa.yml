@@ -14,7 +14,7 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Make icon
-        run: pip3 install --quiet pillow && python3 make_icon.py
+        run: python3 make_icon.py
       - name: Generate project
         run: xcodegen generate
       - name: Build unsigned
