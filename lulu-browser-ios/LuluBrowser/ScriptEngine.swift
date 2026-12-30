@@ -91,7 +91,7 @@ final class GMHandler: NSObject, WKScriptMessageHandler {
         }
         let payload: [String: Any] = ["status": status, "body": text, "url": urlStr]
         if let d = try? JSONSerialization.data(withJSONObject: payload), let j = String(data: d, encoding: .utf8) {
-            store.webView?.evaluateJavaScript("window.__gmCallback('\(id)', \(j))")
+            _ = try? await store.webView?.evaluateJavaScript("window.__gmCallback('\(id)', \(j))")
         }
     }
 }
