@@ -58,7 +58,7 @@ struct TabsSheet: View {
                                     }
                                 }.frame(height: 150).clipped()
                             }
-                            .background(Color(.systemBackground))
+                            .background(Theme.card)
                             .clipShape(RoundedRectangle(cornerRadius: 16))
                             .shadow(color: .black.opacity(0.07), radius: 5, y: 2)
                             .overlay(RoundedRectangle(cornerRadius: 16)
@@ -102,7 +102,7 @@ struct BookmarksSheet: View {
                     Toggle("同步收藏夹与脚本", isOn: $store.googleSync.enabled)
                     if store.googleSync.signedIn {
                         Text(store.googleSync.accountEmail.isEmpty ? "已登录谷歌" : store.googleSync.accountEmail)
-                            .font(.caption).foregroundColor(.gray)
+                            .font(.caption).foregroundColor(.secondary)
                         Button(store.googleSync.busy ? "同步中…" : "立即同步") {
                             Task { await store.googleSync.syncNow(store: store) }
                         }.disabled(store.googleSync.busy || !store.googleSync.enabled)
@@ -112,7 +112,7 @@ struct BookmarksSheet: View {
                             .autocapitalization(.none).disableAutocorrection(true).font(.caption)
                         Button("登录谷歌并同步") { store.googleSync.signIn(store: store) }
                         Text("真同步需在 Google Cloud Console 建 iOS 类型 OAuth 客户端（Bundle ID: com.lulu.browser），把 Client ID 粘到上面一次。数据存 Drive 隐藏的 appDataFolder。")
-                            .font(.caption2).foregroundColor(.gray)
+                            .font(.caption2).foregroundColor(.secondary)
                     }
                     Text(store.googleSync.status).font(.caption).foregroundColor(.orange)
                 }
@@ -128,7 +128,7 @@ struct BookmarksSheet: View {
                         VStack(alignment: .leading) {
                             Text(b.title).lineLimit(1)
                             Text((b.folder.map { $0 + " · " } ?? "") + b.url)
-                                .font(.caption).foregroundColor(.gray).lineLimit(1)
+                                .font(.caption).foregroundColor(.secondary).lineLimit(1)
                         }
                         .contentShape(Rectangle())
                         .onTapGesture { store.navigate(b.url); dismiss() }
@@ -338,6 +338,13 @@ struct SettingsSheet: View {
     var body: some View {
         NavigationView {
             Form {
+                Section("外观") {
+                    Picker("外观", selection: $store.appearance) {
+                        Text("跟随系统").tag("system")
+                        Text("浅色").tag("light")
+                        Text("深色").tag("dark")
+                    }
+                }
                 Section("搜索引擎") {
                     Picker("默认搜索引擎", selection: $store.searchEngine) {
                         ForEach(SearchEngine.allCases) { e in Text(e.rawValue).tag(e) }
@@ -379,7 +386,7 @@ struct SettingsSheet: View {
                     if cleared { Text("已清除").font(.caption).foregroundColor(.green) }
                 }
                 Section("关于") {
-                    LabeledContent("橘子浏览器", value: "1.1.0 (4)")
+                    LabeledContent("橘子浏览器", value: "1.1.1 (5)")
                     LabeledContent("内核", value: "WebKit")
                     NavigationLink("隐私说明") {
                         ScrollView {
@@ -408,7 +415,7 @@ struct ScriptsSheet: View {
                         HStack {
                             VStack(alignment: .leading) {
                                 Text(s.name).lineLimit(1)
-                                Text(s.matches.first ?? "*://*/*").font(.caption).foregroundColor(.gray).lineLimit(1)
+                                Text(s.matches.first ?? "*://*/*").font(.caption).foregroundColor(.secondary).lineLimit(1)
                             }
                             Spacer()
                             Toggle("", isOn: $s.enabled).labelsHidden()

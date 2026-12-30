@@ -2,7 +2,17 @@ import SwiftUI
 
 enum Theme {
     static let accent = Color(red: 0.96, green: 0.45, blue: 0.08)
-    static let warm = Color(red: 1.0, green: 0.985, blue: 0.965)
+    // 动态暖色背景：浅色米白 / 深色暖黑，跟随系统与外观设置
+    static let warm = Color(UIColor { t in
+        t.userInterfaceStyle == .dark
+            ? UIColor(red: 0.07, green: 0.06, blue: 0.05, alpha: 1)
+            : UIColor(red: 1.0, green: 0.985, blue: 0.965, alpha: 1)
+    })
+    static let card = Color(UIColor { t in
+        t.userInterfaceStyle == .dark
+            ? UIColor(red: 0.13, green: 0.12, blue: 0.11, alpha: 1)
+            : UIColor.white
+    })
 }
 
 struct OrangeLogo: View {
@@ -244,7 +254,7 @@ struct NewTabPage: View {
     @State var showAdd = false
     @State var newTitle = ""
     @State var newURL = ""
-    let cols = [GridItem(.adaptive(minimum: 72), spacing: 18)]
+    let cols = Array(repeating: GridItem(.flexible(), spacing: 14), count: 4)
     var body: some View {
         ScrollView {
             VStack(spacing: 22) {
@@ -264,7 +274,7 @@ struct NewTabPage: View {
                     Image(systemName: "camera.fill").foregroundColor(.secondary)
                 }
                 .padding(.horizontal, 17).frame(height: 54)
-                .background(Color(.systemBackground)).clipShape(Capsule())
+                .background(Theme.card).clipShape(Capsule())
                 .overlay(Capsule().stroke(Color(.separator).opacity(0.45), lineWidth: 1))
                 .shadow(color: .black.opacity(0.07), radius: 8, y: 3)
                 if store.isPrivate {
@@ -275,17 +285,17 @@ struct NewTabPage: View {
                                  style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
                 }
                 // 常用网站
-                LazyVGrid(columns: cols, spacing: 20) {
+                LazyVGrid(columns: cols, spacing: 18) {
                     ForEach(store.data.shortcuts) { s in
                         Button { onOpen(s.url) } label: {
                             VStack(spacing: 7) {
                                 FaviconView(urlString: favicon(s.url), size: 30)
                                     .frame(width: 56, height: 56)
-                                    .background(Color(.systemBackground))
+                                    .background(Theme.card)
                                     .clipShape(RoundedRectangle(cornerRadius: 17))
                                     .shadow(color: .black.opacity(0.05), radius: 4, y: 2)
-                                Text(s.title).font(.caption).foregroundColor(.primary).lineLimit(1)
-                            }
+                                Text(s.title).font(.caption).foregroundColor(.primary).lineLimit(1).frame(height: 16)
+                            }.frame(maxWidth: .infinity)
                         }
                         .contextMenu {
                             Button(role: .destructive) {
@@ -297,12 +307,12 @@ struct NewTabPage: View {
                         VStack(spacing: 7) {
                             Image(systemName: "plus").font(.title3).foregroundColor(Theme.accent)
                                 .frame(width: 56, height: 56)
-                                .background(Color(.systemBackground))
+                                .background(Theme.card)
                                 .clipShape(RoundedRectangle(cornerRadius: 17))
                                 .overlay(RoundedRectangle(cornerRadius: 17)
                                     .stroke(Theme.accent.opacity(0.45), style: StrokeStyle(lineWidth: 1, dash: [5, 4])))
-                            Text("添加").font(.caption).foregroundColor(.primary)
-                        }
+                            Text("添加").font(.caption).foregroundColor(.primary).frame(height: 16)
+                        }.frame(maxWidth: .infinity)
                     }
                 }
                 // 快捷卡片
@@ -326,7 +336,7 @@ struct NewTabPage: View {
                                     Spacer()
                                 }
                                 .padding(12)
-                                .background(Color(.systemBackground))
+                                .background(Theme.card)
                                 .clipShape(RoundedRectangle(cornerRadius: 14))
                             }
                         }
@@ -354,10 +364,12 @@ struct NewTabPage: View {
         Button(action: action) {
             VStack(spacing: 7) {
                 Image(systemName: icon).font(.title3).foregroundColor(Theme.accent)
-                Text(title).font(.caption).foregroundColor(.primary)
+                    .frame(height: 24)
+                Text(title).font(.caption).foregroundColor(.primary).lineLimit(1)
+                    .frame(height: 16)
             }
-            .frame(maxWidth: .infinity).padding(.vertical, 14)
-            .background(Color(.systemBackground))
+            .frame(maxWidth: .infinity).frame(height: 72)
+            .background(Theme.card)
             .clipShape(RoundedRectangle(cornerRadius: 17))
             .shadow(color: .black.opacity(0.05), radius: 4, y: 2)
         }

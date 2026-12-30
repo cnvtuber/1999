@@ -53,7 +53,7 @@ struct VideosSheet: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("视频嗅探").font(.headline)
                             Text(store.sniffEnabled ? "已开启，正在嗅探当前页视频" : "默认关，打开才开始嗅探")
-                                .font(.caption).foregroundColor(.gray)
+                                .font(.caption).foregroundColor(.secondary)
                         }
                     }
                     .onChange(of: store.sniffEnabled) { on in
@@ -66,7 +66,7 @@ struct VideosSheet: View {
                         Image(systemName: "film.stack").font(.largeTitle).foregroundColor(.orange)
                         Text("还没嗅探到视频").font(.headline)
                         Text("播放当前页视频后链接会出现在这里。下载保存相册需点按钮，不会自动下载。")
-                            .font(.caption).foregroundColor(.gray).multilineTextAlignment(.center)
+                            .font(.caption).foregroundColor(.secondary).multilineTextAlignment(.center)
                     }.frame(maxWidth: .infinity).padding(.vertical, 24)
                 }
                 ForEach(store.videos) { v in
@@ -92,7 +92,7 @@ struct VideosSheet: View {
                 if progress >= 0 {
                     VStack(alignment: .leading, spacing: 6) {
                         ProgressView(value: progress).tint(.orange)
-                        Text("下载中 \(Int(progress * 100))%").font(.caption).foregroundColor(.gray)
+                        Text("下载中 \(Int(progress * 100))%").font(.caption).foregroundColor(.secondary)
                     }
                 }
                 if !message.isEmpty { Text(message).font(.caption).foregroundColor(.orange) }

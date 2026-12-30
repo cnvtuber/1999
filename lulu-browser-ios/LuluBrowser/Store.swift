@@ -38,6 +38,9 @@ enum SearchEngine: String, CaseIterable, Identifiable {
     @Published var fontScale: Double = UserDefaults.standard.object(forKey: "fontScale") as? Double ?? 1.0 {
         didSet { UserDefaults.standard.set(fontScale, forKey: "fontScale"); applyFont() }
     }
+    @Published var appearance: String = UserDefaults.standard.string(forKey: "appearance") ?? "system" {
+        didSet { UserDefaults.standard.set(appearance, forKey: "appearance") }
+    }
     @Published var searchEngine: SearchEngine = SearchEngine(rawValue: UserDefaults.standard.string(forKey: "searchEngine") ?? "") ?? .google {
         didSet { UserDefaults.standard.set(searchEngine.rawValue, forKey: "searchEngine") }
     }
