@@ -19,3 +19,11 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         INFOPLIST_FILE: LuluBrowser/Info.plist
         CODE_SIGNING_ALLOWED: NO
+    preBuildScripts:
+      - name: Typecheck diagnostics
+        script: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          OUT=$(xcrun swiftc -sdk "$SDK" -target arm64-apple-ios16.0 -swift-version 5 -typecheck "$SRCROOT"/LuluBrowser/*.swift 2>&1)
+          CODE=$?
+          echo "$OUT" | head -n 80 | while IFS= read -r line; do echo "::error::$line"; done
+          exit $CODE
