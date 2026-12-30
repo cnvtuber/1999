@@ -30,6 +30,7 @@ struct WebView: UIViewRepresentable {
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         let store: Store
         private var obs: [NSKeyValueObservation] = []
+        private var lastFaviconHost = ""
         init(store: Store) { self.store = store }
         @objc func pullRefresh(_ r: UIRefreshControl) {
             store.webView?.reload()
@@ -37,13 +38,19 @@ struct WebView: UIViewRepresentable {
         }
         func observe(_ wv: WKWebView) {
             obs.append(wv.observe(\.estimatedProgress) { [weak self] w, _ in
-                Task { @MainActor in self?.store.progress = w.estimatedProgress; self?.store.isLoading = w.isLoading }
+                let p = w.estimatedProgress; let loading = w.isLoading
+                Task { @MainActor in
+                    guard let store = self?.store else { return }
+                    if abs(store.progress - p) > 0.02 || p >= 1 { store.progress = p }
+                    if store.isLoading != loading { store.isLoading = loading }
+                }
             })
             obs.append(wv.observe(\.isLoading) { [weak self] w, _ in
                 Task { @MainActor in self?.store.isLoading = w.isLoading }
             })
             obs.append(wv.observe(\.title) { [weak self] w, _ in
-                Task { @MainActor in self?.store.pageTitle = w.title ?? "" }
+                let t = w.title ?? ""
+                Task { @MainActor in if self?.store.pageTitle != t { self?.store.pageTitle = t } }
             })
         }
         func sync(_ wv: WKWebView, record: Bool) {
@@ -55,9 +62,10 @@ struct WebView: UIViewRepresentable {
                         store.data.tabs[store.data.activeTab].url = u.absoluteString
                         store.data.tabs[store.data.activeTab].title = wv.title ?? ""
                     }
-                    store.address = u.host ?? u.absoluteString
+                    let host = u.host ?? u.absoluteString
+                    if store.address != host { store.address = host }
                     if record { store.recordHistory(title: wv.title ?? "", url: u) } else { store.save() }
-                    fetchFavicon(wv, page: u)
+                    if lastFaviconHost != host { lastFaviconHost = host; fetchFavicon(wv, page: u) }
                 }
             }
         }

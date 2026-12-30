@@ -65,23 +65,39 @@ enum SearchEngine: String, CaseIterable, Identifiable {
         didSet { Keychain.set(aiKey, for: "aiTranslateKey") }
     }
     @Published var translateStatus = ""
+    @Published var extInstallMessage = ""
+    var injectionRevision = 0
+    private var saveWork: DispatchWorkItem?
+    private var rulesTask: Task<Void, Never>?
+    private var rulesGeneration = 0
+    private var lastSnapshotAt: [String: Date] = [:]
     weak var webView: WKWebView?
     // 已编译的扩展网络拦截规则（WKContentRuleList），key=扩展 id
     var compiledRuleLists: [String: WKContentRuleList] = [:]
     // 把已启用扩展的 DNR 翻译规则编译并挂到 WebView；开关/删除后重挂。
     // 编译失败时二分丢弃坏规则，避免一条坏正则拖死整表。
     func refreshContentRules() {
-        Task { @MainActor in
+        rulesGeneration += 1
+        let gen = rulesGeneration
+        rulesTask?.cancel()
+        // 删除的扩展清掉编译缓存，避免残留规则与内存占用
+        let liveKeys = Set(data.extensions.map { $0.extID.isEmpty ? $0.id.uuidString : $0.extID })
+        compiledRuleLists = compiledRuleLists.filter { liveKeys.contains($0.key) }
+        let exts = data.extensions.filter { $0.enabled && !$0.blockRulesJSON.isEmpty }
+        rulesTask = Task { @MainActor in
             var lists: [WKContentRuleList] = []
-            for ext in data.extensions where ext.enabled && !ext.blockRulesJSON.isEmpty {
+            for ext in exts {
+                if Task.isCancelled || gen != rulesGeneration { return }
                 let key = ext.extID.isEmpty ? ext.id.uuidString : ext.extID
                 if let cached = compiledRuleLists[key] { lists.append(cached); continue }
                 if let list = await Self.compileRules(identifier: "orange-ext-" + key,
                                                       json: ext.blockRulesJSON) {
+                    if Task.isCancelled || gen != rulesGeneration { return }
                     compiledRuleLists[key] = list; lists.append(list)
                 }
             }
-            guard let cc = webView?.configuration.userContentController else { return }
+            guard gen == rulesGeneration,
+                  let cc = webView?.configuration.userContentController else { return }
             cc.removeAllContentRuleLists()
             for l in lists { cc.add(l) }
         }
@@ -129,8 +145,21 @@ enum SearchEngine: String, CaseIterable, Identifiable {
         address = displayAddress
     }
     func save() {
-        if let d = try? JSONEncoder().encode(data) { try? d.write(to: file) }
         googleSync.scheduleAutoSync(store: self)
+        saveWork?.cancel()
+        let snapshot = data; let file = self.file
+        let work = DispatchWorkItem {
+            if let d = try? JSONEncoder().encode(snapshot) { try? d.write(to: file, options: .atomic) }
+        }
+        saveWork = work
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.4, execute: work)
+    }
+    func saveNow() {
+        saveWork?.cancel()
+        let snapshot = data; let file = self.file
+        DispatchQueue.global(qos: .utility).async {
+            if let d = try? JSONEncoder().encode(snapshot) { try? d.write(to: file, options: .atomic) }
+        }
     }
     var activeTab: TabState? { data.tabs[safe: data.activeTab] }
     var isPrivate: Bool { activeTab?.isPrivate ?? false }
@@ -157,11 +186,30 @@ enum SearchEngine: String, CaseIterable, Identifiable {
     }
     // 扩展/脚本安装、开关、删除后立即重注入并刷新当前页（旧版只在地址栏跳转时注入，刷新不生效）
     func refreshInjections() {
+        injectionRevision += 1
         save()
         refreshContentRules()
         guard let wv = webView else { return }
         ScriptEngine.installAll(into: wv, store: self)
         if let u = wv.url, u.scheme == "http" || u.scheme == "https" { wv.reload() }
+    }
+    // 删除扩展/脚本：按 id 删并延后重注入，等 List 删除动画结束，
+    // 避免绑定数组在删除瞬间访问已移除元素闪退。
+    func deleteExtensions(ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        data.extensions.removeAll { ids.contains($0.id) }
+        saveNow()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            self?.refreshInjections()
+        }
+    }
+    func deleteScripts(ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        data.scripts.removeAll { ids.contains($0.id) }
+        saveNow()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            self?.refreshInjections()
+        }
     }
     func load(_ url: URL) {
         guard let wv = webView else { return }
@@ -176,11 +224,17 @@ enum SearchEngine: String, CaseIterable, Identifiable {
     }
     func captureSnapshot() {
         guard let wv = webView, let tab = activeTab, !tab.url.isEmpty else { return }
+        let key = tab.id.uuidString
+        if let last = lastSnapshotAt[key], Date().timeIntervalSince(last) < 3 { return }
+        lastSnapshotAt[key] = Date()
         let cfg = WKSnapshotConfiguration()
-        cfg.snapshotWidth = 360
+        cfg.snapshotWidth = 240
         wv.takeSnapshot(with: cfg) { [weak self] img, _ in
-            guard let img, let d = img.jpegData(compressionQuality: 0.6) else { return }
-            Task { @MainActor in self?.snapshots[tab.id.uuidString] = d }
+            guard let img else { return }
+            DispatchQueue.global(qos: .utility).async {
+                guard let d = img.jpegData(compressionQuality: 0.5) else { return }
+                Task { @MainActor in self?.snapshots[key] = d }
+            }
         }
     }
     func switchTab(_ i: Int) {

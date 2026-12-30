@@ -388,7 +388,7 @@ struct SettingsSheet: View {
                     if cleared { Text("已清除").font(.caption).foregroundColor(.green) }
                 }
                 Section("关于") {
-                    LabeledContent("橘子浏览器", value: "1.1.3 (7)")
+                    LabeledContent("橘子浏览器", value: "1.1.5 (9)")
                     LabeledContent("内核", value: "WebKit")
                     NavigationLink("隐私说明") {
                         ScrollView {
@@ -413,20 +413,29 @@ struct ScriptsSheet: View {
         NavigationView {
             List {
                 Section("已安装（\(store.data.scripts.count)）") {
-                    ForEach($store.data.scripts) { $s in
+                    ForEach(store.data.scripts) { s in
                         HStack {
                             VStack(alignment: .leading) {
                                 Text(s.name).lineLimit(1)
                                 Text(s.matches.first ?? "*://*/*").font(.caption).foregroundColor(.secondary).lineLimit(1)
                             }
                             Spacer()
-                            Toggle("", isOn: $s.enabled).labelsHidden()
-                                .onChange(of: s.enabled) { _ in store.save(); reload() }
+                            Toggle("", isOn: Binding(
+                                get: { store.data.scripts.first(where: { $0.id == s.id })?.enabled ?? false },
+                                set: { v in
+                                    if let i = store.data.scripts.firstIndex(where: { $0.id == s.id }) {
+                                        store.data.scripts[i].enabled = v
+                                        store.refreshInjections()
+                                    }
+                                })).labelsHidden()
                         }
                         .contentShape(Rectangle())
                         .onTapGesture { editing = s }
                     }
-                    .onDelete { store.data.scripts.remove(atOffsets: $0); store.save(); reload() }
+                    .onDelete { offsets in
+                        let ids = Set(offsets.compactMap { store.data.scripts[safe: $0]?.id })
+                        store.deleteScripts(ids: ids)
+                    }
                 }
                 Section("添加脚本") {
                     Button("新建脚本") {
@@ -466,7 +475,7 @@ struct ScriptsSheet: View {
     func install(_ code: String) {
         let s = UserScript(name: UserScript.parseName(code), code: code)
         store.data.scripts.removeAll { $0.name == s.name }
-        store.data.scripts.append(s); store.save(); reload()
+        store.data.scripts.append(s); store.refreshInjections()
         message = "已安装：\(s.name)"
     }
     func installFromLink() async {
@@ -494,8 +503,7 @@ struct ScriptEditor: View {
                         if let i = store.data.scripts.firstIndex(where: { $0.id == script.id }) {
                             store.data.scripts[i] = script
                         } else { store.data.scripts.append(script) }
-                        store.save()
-                        if let u = store.activeURL { store.load(u) }
+                        store.refreshInjections()
                         dismiss()
                     }
                 }

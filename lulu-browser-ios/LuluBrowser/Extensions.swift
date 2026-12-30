@@ -232,6 +232,32 @@ enum ExtensionInstaller {
         })();
         """#
     }
+    // 从任意输入提取扩展 ID：商店链接 /detail/名称/<32位>、带参数链接、纯 ID 都认。
+    // Chrome 扩展 ID 是 32 位 a-p 字母。
+    static func extractExtID(_ input: String) -> String? {
+        let t = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let r = t.range(of: "[a-p]{32}", options: .regularExpression) { return String(t[r]) }
+        if let r = t.lowercased().range(of: "[a-z]{32}", options: .regularExpression) { return String(t.lowercased()[r]) }
+        return nil
+    }
+    // 商店详情页注入一键安装按钮，点击把 ID 发回原生层安装
+    static let storePageJS = """
+    (function(){
+      function extID(){ var m=location.pathname.match(/([a-p]{32})/); return m?m[1]:null; }
+      function addBtn(){
+        var id=extID(); var old=document.getElementById('orange-install-btn');
+        if(!id){ if(old)old.remove(); return; }
+        if(old){ old.dataset.id=id; return; }
+        var b=document.createElement('button'); b.id='orange-install-btn'; b.dataset.id=id;
+        b.textContent='🍊 安装到橘子浏览器';
+        b.style.cssText='position:fixed;left:50%;transform:translateX(-50%);bottom:96px;z-index:99999;background:#f56b14;color:#fff;border:none;border-radius:999px;padding:13px 24px;font-size:16px;font-weight:600;box-shadow:0 6px 20px rgba(0,0,0,.3)';
+        b.onclick=function(){ b.textContent='安装中…';
+          window.webkit.messageHandlers.gm.postMessage({type:'installExt',id:b.dataset.id}); };
+        document.body.appendChild(b);
+      }
+      addBtn(); setInterval(addBtn,1500);
+    })();
+    """
     static func chromeShim(extID: String) -> String {
         """
         (function(){
@@ -448,14 +474,31 @@ struct ExtensionsSheet: View {
                         store.navigate("https://chromewebstore.google.com")
                         dismiss()
                     } label: { Label("打开 Chrome 网上应用店", systemImage: "storefront.fill") }
+                    Text("不用找 ID：打开商店点进扩展详情页，页面下方会出现「🍊 安装到橘子浏览器」按钮，点它就行。")
+                        .font(.caption).foregroundColor(.secondary)
+                    Text("或者把商店链接粘到下面，会自动识别：")
+                        .font(.caption).foregroundColor(.secondary)
                     HStack {
-                        TextField("粘贴扩展 ID 或商店链接", text: $pasteID)
+                        TextField("粘贴商店链接或扩展 ID", text: $pasteID)
                             .autocapitalization(.none).disableAutocorrection(true).font(.caption)
+                        Button("粘贴") { pasteID = UIPasteboard.general.string ?? "" }
+                            .font(.caption)
                         Button("安装") { Task { await installFromStore(pasteID) } }
+                            .disabled(ExtensionInstaller.extractExtID(pasteID) == nil)
                     }
-                    Text("在商店详情页复制链接粘到上面即可安装。兼容层支持 content script 与 popup，依赖后台脚本的扩展核心功能可能不可用。")
+                    if let id = ExtensionInstaller.extractExtID(pasteID) {
+                        Label("已识别扩展 ID：\(id)", systemImage: "checkmark.circle.fill")
+                            .font(.caption2).foregroundColor(.green)
+                    } else if !pasteID.isEmpty {
+                        Text("还没识别到 ID，链接长这样：chromewebstore.google.com/detail/名称/32位字母")
+                            .font(.caption2).foregroundColor(.orange)
+                    }
+                    Text("示例（uBlock Origin Lite）：https://chromewebstore.google.com/detail/ddkjiahejlhfcafbddmgiahcphecmpfh")
                         .font(.caption2).foregroundColor(.secondary)
                     if !message.isEmpty { Text(message).font(.caption).foregroundColor(Theme.accent) }
+                    if !store.extInstallMessage.isEmpty {
+                        Text(store.extInstallMessage).font(.caption).foregroundColor(Theme.accent)
+                    }
                 }
                 Section("精选扩展") {
                     Picker("分类", selection: $category) {
@@ -487,7 +530,7 @@ struct ExtensionsSheet: View {
                     }
                 }
                 Section("已安装（\(store.data.extensions.count)）") {
-                    ForEach($store.data.extensions) { $ext in
+                    ForEach(store.data.extensions) { ext in
                         HStack(spacing: 10) {
                             Image(systemName: ext.icon).foregroundColor(Theme.accent)
                             VStack(alignment: .leading, spacing: 1) {
@@ -499,11 +542,20 @@ struct ExtensionsSheet: View {
                             if !ext.popupHTML.isEmpty {
                                 Button("打开") { popupExt = ext }.font(.caption)
                             }
-                            Toggle("", isOn: $ext.enabled).labelsHidden()
-                                .onChange(of: ext.enabled) { _ in store.refreshInjections() }
+                            Toggle("", isOn: Binding(
+                                get: { store.data.extensions.first(where: { $0.id == ext.id })?.enabled ?? false },
+                                set: { v in
+                                    if let i = store.data.extensions.firstIndex(where: { $0.id == ext.id }) {
+                                        store.data.extensions[i].enabled = v
+                                        store.refreshInjections()
+                                    }
+                                })).labelsHidden()
                         }
                     }
-                    .onDelete { store.data.extensions.remove(atOffsets: $0); store.refreshInjections() }
+                    .onDelete { offsets in
+                        let ids = Set(offsets.compactMap { store.data.extensions[safe: $0]?.id })
+                        store.deleteExtensions(ids: ids)
+                    }
                     Button("导入扩展包（zip / crx）") { showImport = true }
                     Button("运行扩展自检（当前页）") {
                         Task { @MainActor in
@@ -528,25 +580,24 @@ struct ExtensionsSheet: View {
         }
     }
     func install(data: Data, extID: String) {
-        let files = ExtensionInstaller.unzip(data)
-        guard let ext = ExtensionInstaller.parse(files, extID: extID) else {
-            message = "解析失败：包里没有 manifest.json"; return
+        message = "解析中…"
+        Task { @MainActor in
+            let ext = await Task.detached(priority: .userInitiated) {
+                ExtensionInstaller.parse(ExtensionInstaller.unzip(data), extID: extID)
+            }.value
+            guard let ext else { message = "解析失败：包里没有 manifest.json"; return }
+            store.data.extensions.removeAll { $0.name == ext.name }
+            store.data.extensions.append(ext); store.refreshInjections()
+            message = "已安装：\(ext.name)，已自动刷新当前页"
         }
-        store.data.extensions.removeAll { $0.name == ext.name }
-        store.data.extensions.append(ext); store.refreshInjections()
-        message = "已安装：\(ext.name)，已自动刷新当前页"
     }
     func installFromStore(_ input: String) async {
-        let t = input.trimmingCharacters(in: .whitespaces)
-        let id = t.components(separatedBy: "/").last(where: { $0.count == 32 }) ?? t
-        guard id.count == 32 else { message = "没认出扩展 ID（32 位字母）"; return }
-        message = "下载中…"
-        let urlStr = "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=120.0&acceptformat=crx3&x=id%3D\(id)%26installsource%3Dondemand%26uc"
-        guard let url = URL(string: urlStr),
-              let (data, _) = try? await URLSession.shared.data(from: url), data.count > 1000 else {
-            message = "下载失败，检查网络或 ID"; return
+        guard let id = ExtensionInstaller.extractExtID(input) else {
+            message = "没认出扩展 ID，把商店详情页链接整段粘过来"; return
         }
-        install(data: data, extID: id)
+        message = "下载中…"
+        await store.installExtensionFromStore(id: id)
+        message = store.extInstallMessage
     }
 }
 
@@ -569,4 +620,25 @@ struct PopupWebView: UIViewRepresentable {
         return wv
     }
     func updateUIView(_ wv: WKWebView, context: Context) {}
+}
+
+
+extension Store {
+    // 按 ID 从 Chrome 应用店下载并安装；解析/翻译规则在后台做，不卡主线程。
+    @MainActor func installExtensionFromStore(id: String) async {
+        extInstallMessage = "下载扩展中…"
+        let urlStr = "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=120.0&acceptformat=crx3&x=id%3D\(id)%26installsource%3Dondemand%26uc"
+        guard let url = URL(string: urlStr),
+              let (data, _) = try? await URLSession.shared.data(from: url), data.count > 1000 else {
+            extInstallMessage = "下载失败，检查网络或链接"; return
+        }
+        let ext = await Task.detached(priority: .userInitiated) {
+            ExtensionInstaller.parse(ExtensionInstaller.unzip(data), extID: id)
+        }.value
+        guard let ext else { extInstallMessage = "解析失败：包里没有 manifest.json"; return }
+        data.extensions.removeAll { $0.name == ext.name || (!$0.extID.isEmpty && $0.extID == id) }
+        data.extensions.append(ext)
+        refreshInjections()
+        extInstallMessage = "已安装：\(ext.name)"
+    }
 }

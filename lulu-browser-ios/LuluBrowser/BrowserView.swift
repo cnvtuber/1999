@@ -80,10 +80,28 @@ struct BrowserView: View {
                     WebView(store: store)
                         .id("\(store.activeTab?.id.uuidString ?? "")-\(store.isPrivate)")
                 }
-                if editing && !store.suggestions(store.address).isEmpty {
-                    suggestionsList
+                if editing {
+                    let sug = store.suggestions(store.address)
+                    if !sug.isEmpty { suggestionsList(sug) }
                 }
                 if showFind { findBar }
+                if let u = store.activeURL, u.host == "chromewebstore.google.com",
+                   let id = ExtensionInstaller.extractExtID(u.absoluteString) {
+                    VStack {
+                        Spacer()
+                        Button {
+                            Task { await store.installExtensionFromStore(id: id) }
+                        } label: {
+                            Label(store.extInstallMessage.isEmpty ? "安装到橘子浏览器" : store.extInstallMessage,
+                                  systemImage: "puzzlepiece.extension.fill")
+                                .font(.subheadline.bold()).foregroundColor(.white)
+                                .padding(.horizontal, 20).padding(.vertical, 12)
+                                .background(Theme.accent).clipShape(Capsule())
+                                .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
+                        }
+                        .padding(.bottom, 14)
+                    }
+                }
             }
             toolbar
         }
@@ -183,9 +201,9 @@ struct BrowserView: View {
         .padding(.horizontal, 12).padding(.vertical, 6)
         .background(Theme.warm)
     }
-    var suggestionsList: some View {
+    func suggestionsList(_ sug: [(title: String, url: String, icon: String)]) -> some View {
         VStack(spacing: 0) {
-            ForEach(store.suggestions(store.address), id: \.url) { s in
+            ForEach(sug, id: \.url) { s in
                 Button { store.navigate(s.url); addressFocused = false } label: {
                     HStack(spacing: 10) {
                         Image(systemName: s.icon).foregroundColor(.secondary).frame(width: 20)
@@ -219,19 +237,23 @@ struct BrowserView: View {
     var toolbar: some View {
         HStack(spacing: 0) {
             toolBtn("chevron.left", store.canBack) { store.webView?.goBack() }
+            Spacer()
             toolBtn("chevron.right", store.canForward) { store.webView?.goForward() }
+            Spacer()
             Button { store.newTab(isPrivate: store.isPrivate) } label: {
                 Image(systemName: "plus").font(.title3.weight(.bold)).foregroundColor(.white)
                     .frame(width: 42, height: 42).background(Theme.accent).clipShape(Circle())
                     .shadow(color: Theme.accent.opacity(0.35), radius: 5, y: 2)
-            }.frame(maxWidth: .infinity)
+            }.frame(width: 52)
+            Spacer()
             Button { sheet = .tabs } label: {
                 ZStack {
                     RoundedRectangle(cornerRadius: 6).stroke(Color.primary, lineWidth: 1.6)
                         .frame(width: 24, height: 24)
                     Text("\(store.data.tabs.count)").font(.caption.bold()).foregroundColor(.primary)
-                }.frame(maxWidth: .infinity).frame(height: 44)
+                }.frame(width: 52, height: 44).contentShape(Rectangle())
             }.accessibilityLabel("标签页 \(store.data.tabs.count) 个")
+            Spacer()
             toolBtn("ellipsis", true) { sheet = .menu }
         }
         .padding(.horizontal, 10).padding(.top, 6).padding(.bottom, 2)
@@ -240,7 +262,7 @@ struct BrowserView: View {
     }
     func toolBtn(_ icon: String, _ enabled: Bool, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: icon).font(.title3).frame(maxWidth: .infinity).frame(height: 44)
+            Image(systemName: icon).font(.title3).frame(width: 44, height: 44).contentShape(Rectangle())
         }
         .disabled(!enabled).opacity(enabled ? 1 : 0.3).foregroundColor(.primary)
     }
@@ -295,8 +317,9 @@ struct NewTabPage: View {
                                     .clipShape(RoundedRectangle(cornerRadius: 17))
                                     .shadow(color: .black.opacity(0.05), radius: 4, y: 2)
                                 Text(s.title).font(.caption).foregroundColor(.primary).lineLimit(1).frame(height: 16)
-                            }.frame(maxWidth: .infinity)
+                            }.frame(width: 68).contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
                         .contextMenu {
                             Button(role: .destructive) {
                                 store.data.shortcuts.removeAll { $0.id == s.id }; store.save()
@@ -312,11 +335,11 @@ struct NewTabPage: View {
                                 .overlay(RoundedRectangle(cornerRadius: 17)
                                     .stroke(Theme.accent.opacity(0.45), style: StrokeStyle(lineWidth: 1, dash: [5, 4])))
                             Text("添加").font(.caption).foregroundColor(.primary).frame(height: 16)
-                        }.frame(maxWidth: .infinity)
-                    }
+                        }.frame(width: 68).contentShape(Rectangle())
+                    }.buttonStyle(.plain)
                 }
                 // 快捷卡片
-                HStack(spacing: 12) {
+                HStack(spacing: 14) {
                     card("star.fill", "书签") { openSheet(.bookmarks) }
                     card("clock.arrow.circlepath", "历史记录") { openSheet(.history) }
                     card("eyeglasses", "无痕") { store.newTab(isPrivate: true) }
@@ -368,7 +391,7 @@ struct NewTabPage: View {
                 Text(title).font(.caption).foregroundColor(.primary).lineLimit(1)
                     .frame(height: 16)
             }
-            .frame(maxWidth: .infinity).frame(height: 72)
+            .frame(width: 76, height: 72).contentShape(RoundedRectangle(cornerRadius: 17))
             .background(Theme.card)
             .clipShape(RoundedRectangle(cornerRadius: 17))
             .shadow(color: .black.opacity(0.05), radius: 4, y: 2)

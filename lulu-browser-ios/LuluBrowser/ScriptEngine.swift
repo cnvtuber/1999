@@ -33,28 +33,47 @@ enum ScriptEngine {
     @MainActor static func installAll(into wv: WKWebView, store: Store) {
         install(into: wv, url: wv.url ?? store.activeURL ?? URL(string: "about:blank")!, store: store)
     }
+    // 注入脚本缓存：每次导航都重拼全部扩展 JS（可达 MB 级）是卡顿来源，
+    // 按 revision+适用脚本集合缓存 WKUserScript 数组复用。
+    @MainActor private static var cacheKey = ""
+    @MainActor private static var cacheScripts: [WKUserScript] = []
     @MainActor static func install(into wv: WKWebView, url: URL, store: Store) {
+        let applicable = store.data.scripts.filter { $0.enabled && $0.applies(to: url) }.map { $0.id.uuidString }
+        let isStorePage = url.host == "chromewebstore.google.com"
+        let key = "\(store.injectionRevision)|\(store.sniffEnabled)|\(applicable.joined(separator: ","))|\(isStorePage)"
         let cc = wv.configuration.userContentController
         cc.removeAllUserScripts()
-        if store.sniffEnabled { cc.addUserScript(WKUserScript(source: VideoSniffer.js, injectionTime: .atDocumentStart, forMainFrameOnly: false)) }
+        if key == cacheKey {
+            for sc in cacheScripts { cc.addUserScript(sc) }
+            store.menuCommands = []
+            return
+        }
+        var built: [WKUserScript] = []
+        func add(_ sc: WKUserScript) { built.append(sc); cc.addUserScript(sc) }
+        if store.sniffEnabled { add(WKUserScript(source: VideoSniffer.js, injectionTime: .atDocumentStart, forMainFrameOnly: false)) }
         store.menuCommands = []
         for s in store.data.scripts where s.enabled && s.applies(to: url) {
             let prefix = s.name + "::"
             let vals = Dictionary(uniqueKeysWithValues: store.data.gmValues.filter { $0.key.hasPrefix(prefix) }
                 .map { (String($0.key.dropFirst(prefix.count)), $0.value) })
             let time: WKUserScriptInjectionTime = s.runAt.contains("start") ? .atDocumentStart : .atDocumentEnd
-            cc.addUserScript(WKUserScript(source: shim(scriptName: s.name, values: vals), injectionTime: .atDocumentStart, forMainFrameOnly: false))
-            cc.addUserScript(WKUserScript(source: s.code, injectionTime: time, forMainFrameOnly: false))
+            add(WKUserScript(source: shim(scriptName: s.name, values: vals), injectionTime: .atDocumentStart, forMainFrameOnly: false))
+            add(WKUserScript(source: s.code, injectionTime: time, forMainFrameOnly: false))
         }
         // 扩展：全部注入 + JS 运行时按 location 匹配守卫。
         // 这样站内跳转/刷新/重定向到新域名也生效，不再只认首次 load 的 URL。
         for ext in store.data.extensions where ext.enabled && !ext.contentJS.isEmpty {
-            cc.addUserScript(WKUserScript(source: ExtensionInstaller.chromeShim(extID: ext.extID),
+            add(WKUserScript(source: ExtensionInstaller.chromeShim(extID: ext.extID),
                                           injectionTime: .atDocumentStart, forMainFrameOnly: false))
-            cc.addUserScript(WKUserScript(source: ExtensionInstaller.guardedJS(ext),
+            add(WKUserScript(source: ExtensionInstaller.guardedJS(ext),
                                           injectionTime: ext.runAt.contains("start") ? .atDocumentStart : .atDocumentEnd,
                                           forMainFrameOnly: false))
         }
+        if isStorePage {
+            add(WKUserScript(source: ExtensionInstaller.storePageJS,
+                             injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+        }
+        cacheKey = key; cacheScripts = built
     }
 }
 
@@ -84,6 +103,8 @@ final class GMHandler: NSObject, WKScriptMessageHandler {
                     let v = FoundVideo(url: u, kind: body["kind"] as? String ?? "video", playing: body["playing"] as? Bool ?? false)
                     if v.playing { store.videos.insert(v, at: 0) } else { store.videos.append(v) }
                 }
+            case "installExt":
+                if let id = body["id"] as? String { await store.installExtensionFromStore(id: id) }
             case "xhr":
                 await xhr(body, store: store)
             default: break
