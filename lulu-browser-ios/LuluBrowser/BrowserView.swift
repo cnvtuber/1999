@@ -91,8 +91,15 @@ struct FaviconView: View {
     var size: CGFloat = 18
     var body: some View {
         if let s = urlString, let u = URL(string: s) {
-            AsyncImage(url: u, transaction: Transaction(animation: .orangeSpring)) { img in img.resizable().scaledToFit() }
-            placeholder: { Image(systemName: "globe").foregroundColor(.secondary) }
+            // transaction 版 AsyncImage 只认 phase 闭包，没有 placeholder 参数，
+            // 混用会报 extra argument 'transaction'；占位图在 phase 里自己给。
+            AsyncImage(url: u, transaction: Transaction(animation: .orangeSpring)) { phase in
+                if let img = phase.image {
+                    img.resizable().scaledToFit()
+                } else {
+                    Image(systemName: "globe").foregroundColor(.secondary)
+                }
+            }
             .frame(width: size, height: size)
         } else {
             Image(systemName: "globe").foregroundColor(.secondary).frame(width: size, height: size)
