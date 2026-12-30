@@ -39,7 +39,13 @@ struct TabsSheet: View {
                                     Text(tab.title.isEmpty ? (tab.url.isEmpty ? "新标签页" : (URL(string: tab.url)?.host ?? tab.url)) : tab.title)
                                         .font(.caption.bold()).lineLimit(1)
                                     Spacer()
-                                    Button { store.closeTab(i) } label: {
+                                    Button {
+                                        // 关掉唯一标签：closeTab 已自动新建起始页，
+                                        // 立即退出标签页界面直接进入，不停着等点选。
+                                        let wasOnlyTab = store.data.tabs.count == 1
+                                        store.closeTab(i)
+                                        if wasOnlyTab { dismiss() }
+                                    } label: {
                                         Image(systemName: "xmark").font(.caption2.bold()).foregroundColor(.secondary)
                                             .frame(width: 30, height: 30)
                                             .background(Color(.secondarySystemBackground)).clipShape(Circle())
@@ -388,7 +394,7 @@ struct SettingsSheet: View {
                     if cleared { Text("已清除").font(.caption).foregroundColor(.green) }
                 }
                 Section("关于") {
-                    LabeledContent("橘子浏览器", value: "1.1.5 (9)")
+                    LabeledContent("橘子浏览器", value: "1.1.7 (11)")
                     LabeledContent("内核", value: "WebKit")
                     NavigationLink("隐私说明") {
                         ScrollView {

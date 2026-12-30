@@ -288,7 +288,13 @@ enum SearchEngine: String, CaseIterable, Identifiable {
         }
         tabCoordinators.removeValue(forKey: closedID)
         data.tabs.remove(at: i)
-        if data.tabs.isEmpty { data.tabs = [TabState()]; data.activeTab = 0 }
+        if data.tabs.isEmpty {
+            // 没有其他标签：自动新建起始页并设为当前页，界面随即进入起始页。
+            data.tabs = [TabState()]; data.activeTab = 0
+            address = ""; pageTitle = ""; faviconURL = nil; videos = []
+            canBack = false; canForward = false; isLoading = false; progress = 0
+            isTranslated = false; translateStatus = ""
+        }
         else if i < data.activeTab { data.activeTab -= 1 }
         else { data.activeTab = min(data.activeTab, data.tabs.count - 1) }
         save(); address = displayAddress
