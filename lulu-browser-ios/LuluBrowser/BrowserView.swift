@@ -132,6 +132,7 @@ struct BrowserView: View {
                     if !sug.isEmpty { suggestionsList(sug) }
                 }
                 if showFind { findBar }
+                if !store.translateStatus.isEmpty { translateBanner }
                 installOverlay
             }
             toolbar
@@ -168,6 +169,59 @@ struct BrowserView: View {
         }
         .padding(.horizontal, 14).padding(.top, 4).padding(.bottom, 2)
         .background(Theme.warm)
+    }
+
+    // 翻译状态横幅：进度/成功/失败原因都明示，可关闭
+    var translateBanner: some View {
+        VStack {
+            HStack(spacing: 8) {
+                if store.isTranslating { ProgressView().scaleEffect(0.8) }
+                else { Image(systemName: store.isTranslated ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                    .foregroundColor(store.isTranslated ? .green : .orange) }
+                Text(store.translateStatus).font(.footnote).foregroundColor(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                if !store.isTranslating {
+                    Button { store.translateStatus = "" } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundColor(.secondary)
+                    }
+                }
+            }
+            .padding(.horizontal, 14).padding(.vertical, 9)
+            .background(.regularMaterial).clipShape(RoundedRectangle(cornerRadius: 14))
+            .shadow(color: .black.opacity(0.15), radius: 8, y: 3)
+            .padding(.horizontal, 14).padding(.top, 8)
+            Spacer()
+        }
+        .zIndex(15)
+    }
+    // 地址栏旁翻译按钮：点一下选引擎翻译，已翻译时可恢复原文
+    var translateButton: some View {
+        Menu {
+            Button { store.translateWith(engine: "google") } label: {
+                Label("谷歌翻译\(store.translateEngine == "google" ? " ✓" : "")", systemImage: "globe")
+            }
+            Button { store.translateWith(engine: "microsoft") } label: {
+                Label("微软翻译\(store.translateEngine == "microsoft" ? " ✓" : "")", systemImage: "globe.asia.australia")
+            }
+            Button { store.translateWith(engine: "ai") } label: {
+                Label("AI 翻译\(store.translateEngine == "ai" ? " ✓" : "")", systemImage: "sparkles")
+            }
+            if store.isTranslated {
+                Divider()
+                Button { store.translatePage() } label: { Label("显示原文", systemImage: "arrow.uturn.backward") }
+            }
+        } label: {
+            if store.isTranslating {
+                ProgressView().frame(width: 32, height: 40)
+            } else {
+                Image(systemName: "character.book.closed")
+                    .font(.body)
+                    .foregroundColor(store.isTranslated ? Theme.accent : .primary)
+                    .frame(width: 32, height: 40)
+            }
+        }
+        .accessibilityLabel("翻译此页")
     }
     var addressBar: some View {
         HStack(spacing: 8) {
@@ -208,6 +262,7 @@ struct BrowserView: View {
                 Button("取消") { addressFocused = false }
                     .font(.subheadline).foregroundColor(Theme.accent)
             } else if !store.isNewTabPage {
+                translateButton
                 Button { if store.isLoading { store.webView?.stopLoading() } else { _ = store.webView?.reload() } } label: {
                     Image(systemName: store.isLoading ? "xmark" : "arrow.clockwise")
                         .font(.body).foregroundColor(.primary).frame(width: 32, height: 40)

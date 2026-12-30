@@ -469,6 +469,10 @@ struct SettingsSheet: View {
                         SecureField("API 密钥（自填）", text: $store.aiKey).font(.caption)
                         TextField("模型", text: $store.aiModel)
                             .autocapitalization(.none).disableAutocorrection(true).font(.caption)
+                        Button { store.testAI() } label: { Label("测试 AI 接口", systemImage: "antenna.radiowaves.left.and.right") }
+                        if !store.aiTestStatus.isEmpty {
+                            Text(store.aiTestStatus).font(.caption).foregroundColor(.secondary)
+                        }
                     }
                     Picker("目标语言", selection: $store.translateLang) {
                         Text("简体中文").tag("zh-CN")
@@ -484,7 +488,7 @@ struct SettingsSheet: View {
                     if cleared { Text("已清除").font(.caption).foregroundColor(.green) }
                 }
                 Section("关于") {
-                    LabeledContent("橘子浏览器", value: "1.1.9 (13)")
+                    LabeledContent("橘子浏览器", value: "1.1.12 (16)")
                     LabeledContent("内核", value: "WebKit")
                     NavigationLink("隐私说明") {
                         ScrollView {

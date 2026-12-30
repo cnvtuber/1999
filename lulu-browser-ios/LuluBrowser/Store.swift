@@ -65,6 +65,10 @@ enum SearchEngine: String, CaseIterable, Identifiable {
         didSet { Keychain.set(aiKey, for: "aiTranslateKey") }
     }
     @Published var translateStatus = ""
+    @Published var isTranslating = false
+    @Published var aiTestStatus = ""
+    private var msToken = ""
+    private var msTokenExpiry = Date.distantPast
     @Published var extInstallMessage = ""
     @Published var extInstalling = false
     // iOS 18.4+ WKWebExtension 真跑的扩展 packageDir 集合；命中的扩展不再走兼容层注入/DNR 翻译，避免双跑
@@ -385,16 +389,33 @@ enum SearchEngine: String, CaseIterable, Identifiable {
             webView?.evaluateJavaScript("window.__luluRestore&&window.__luluRestore()", completionHandler: nil)
             isTranslated = false; translateStatus = ""; return
         }
+        guard !isTranslating else { return }
+        // AI 没填密钥：明确提示，不静默失败
+        if translateEngine == "ai" && aiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            translateStatus = "AI 翻译还没填密钥：去「···菜单 → 设置 → 翻译」填 API 密钥，或在地址栏翻译按钮换谷歌/微软"
+            return
+        }
         Task { @MainActor in await runTranslate() }
     }
+    func translateWith(engine: String) {
+        if isTranslated && translateEngine == engine { translatePage(); return }
+        if isTranslated { // 先恢复原文再换引擎重翻
+            webView?.evaluateJavaScript("window.__luluRestore&&window.__luluRestore()", completionHandler: nil)
+            isTranslated = false
+        }
+        translateEngine = engine
+        translatePage()
+    }
     private func runTranslate() async {
-        guard let wv = webView else { return }
-        translateStatus = "翻译中…"
+        guard let wv = webView else { translateStatus = "翻译失败：页面还没加载好"; return }
+        isTranslating = true
+        defer { isTranslating = false }
+        translateStatus = "翻译中（\(engineName)）…"
         let collect = """
         (function(){var nodes=[];var w=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);var n;
         while(n=w.nextNode()){var t=n.nodeValue.trim();
-        if(t.length>1&&/[A-Za-z\\u3040-\\u30ff\\uac00-\\ud7af]/.test(t)&&n.parentElement&&!/SCRIPT|STYLE|TEXTAREA|INPUT/.test(n.parentElement.tagName))nodes.push(n);}
-        nodes=nodes.slice(0,300);window.__luluNodes=nodes;
+        if(t.length>1&&/[A-Za-z\\u3040-\\u30ff\\u3400-\\u9fff\\uac00-\\ud7af]/.test(t)&&n.parentElement&&!/SCRIPT|STYLE|TEXTAREA|INPUT|CODE|PRE|NOSCRIPT/.test(n.parentElement.tagName))nodes.push(n);}
+        nodes=nodes.slice(0,400);window.__luluNodes=nodes;
         window.__luluOrig=nodes.map(function(x){return x.nodeValue});
         window.__luluRestore=function(){if(window.__luluNodes)window.__luluNodes.forEach(function(x,i){x.nodeValue=window.__luluOrig[i]})};
         return JSON.stringify(nodes.map(function(x){return x.nodeValue.trim()}));})()
@@ -404,73 +425,189 @@ enum SearchEngine: String, CaseIterable, Identifiable {
             translateStatus = "本页没有可翻译文本"; return
         }
         var results: [String] = []
+        var failed = 0
         var i = 0
+        let batchLimit = translateEngine == "ai" ? 1200 : 900
         while i < texts.count {
             var batch: [String] = []; var len = 0
-            while i < texts.count && (batch.isEmpty || len + texts[i].count < 1500) { batch.append(texts[i]); len += texts[i].count + 4; i += 1 }
+            while i < texts.count && (batch.isEmpty || len + texts[i].count < batchLimit) { batch.append(texts[i]); len += texts[i].count + 4; i += 1 }
+            translateStatus = "翻译中（\(engineName)）\(results.count)/\(texts.count)…"
             let joined = batch.joined(separator: "\n@@@\n")
-            let out = await translateText(joined)
-            var parts = out.components(separatedBy: "@@@").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            while parts.count < batch.count { parts.append(batch[parts.count]) }
-            results += Array(parts.prefix(batch.count))
+            if let out = await translateText(joined) {
+                var parts = out.components(separatedBy: "@@@").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                if parts.count != batch.count && batch.count > 1 {
+                    // 分段对不齐：逐条重翻这一批，保证回填不错位
+                    parts = []
+                    for t in batch { parts.append(await translateText(t) ?? t) }
+                }
+                while parts.count < batch.count { parts.append(batch[parts.count]) }
+                results += Array(parts.prefix(batch.count))
+            } else {
+                failed += batch.count
+                results += batch
+                if failed >= batch.count && results.count == batch.count { break } // 第一批就全失败：直接报错，不装成功
+            }
+        }
+        if failed == texts.count || (failed > 0 && results == texts) {
+            isTranslated = false
+            if translateStatus.hasPrefix("翻译中") { translateStatus = "翻译失败（\(engineName)），换个引擎试试" }
+            return
         }
         if let data = try? JSONEncoder().encode(results), let json = String(data: data, encoding: .utf8) {
-            _ = try? await wv.evaluateJavaScript(
-                "(function(a){if(window.__luluNodes)window.__luluNodes.forEach(function(x,i){if(a[i])x.nodeValue=a[i]})})(\(json))")
-            isTranslated = true; translateStatus = "已翻译（\(engineName)）"
+            let applied = try? await wv.evaluateJavaScript(
+                "(function(a){var c=0;if(window.__luluNodes)window.__luluNodes.forEach(function(x,i){if(a[i]&&a[i]!==x.nodeValue.trim()){var o=x.nodeValue;x.nodeValue=(o.match(/^\\s*/)[0])+a[i]+(o.match(/\\s*$/)[0]);c++}});return c})(\(json))") as? Int
+            if let applied, applied > 0 {
+                isTranslated = true
+                translateStatus = failed > 0 ? "已翻译 \(applied) 处（\(engineName)，\(failed) 处失败）" : "已翻译 \(applied) 处（\(engineName)）"
+            } else {
+                isTranslated = false
+                translateStatus = "翻译没生效：译文和原文一样或页面已变化，换个引擎试试"
+            }
         }
     }
     var engineName: String {
         switch translateEngine { case "microsoft": return "微软翻译"; case "ai": return "AI 翻译"; default: return "谷歌翻译" }
     }
-    private func translateText(_ q: String) async -> String {
+    // 返回 nil 表示失败，translateStatus 已写明原因；绝不拿原文冒充译文
+    private func translateText(_ q: String) async -> String? {
         switch translateEngine {
         case "microsoft": return await microsoftTranslate(q)
         case "ai": return await aiTranslate(q)
         default: return await googleTranslate(q)
         }
     }
-    private func googleTranslate(_ q: String) async -> String {
-        let tl = translateLang == "zh-CN" ? "zh-CN" : translateLang
+    private func googleTranslate(_ q: String) async -> String? {
         var c = URLComponents(string: "https://translate.googleapis.com/translate_a/single")!
         c.queryItems = [URLQueryItem(name: "client", value: "gtx"), URLQueryItem(name: "sl", value: "auto"),
-                        URLQueryItem(name: "tl", value: tl), URLQueryItem(name: "dt", value: "t"),
-                        URLQueryItem(name: "q", value: q)]
-        guard let url = c.url, let (data, _) = try? await URLSession.shared.data(from: url),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [Any],
-              let segs = obj.first as? [[Any]] else { return q }
-        return segs.compactMap { $0.first as? String }.joined()
-    }
-    private func microsoftTranslate(_ q: String) async -> String {
-        let to = translateLang == "zh-CN" ? "zh-Hans" : (translateLang == "zh-TW" ? "zh-Hant" : translateLang)
-        guard let url = URL(string: "https://edge.microsoft.com/translate/translatetext?api-version=3.0&to=\(to)") else { return q }
-        var req = URLRequest(url: url); req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try? JSONSerialization.data(withJSONObject: [["Text": q]])
-        guard let (data, _) = try? await URLSession.shared.data(for: req),
-              let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
-              let tr = arr.first?["translations"] as? [[String: Any]],
-              let text = tr.first?["text"] as? String else { return q }
-        return text
-    }
-    private func aiTranslate(_ q: String) async -> String {
-        let base = aiBaseURL.hasSuffix("/") ? String(aiBaseURL.dropLast()) : aiBaseURL
-        guard !aiKey.isEmpty, let url = URL(string: base + "/chat/completions") else {
-            translateStatus = "AI 翻译需在设置填 API 密钥"; return q
+                        URLQueryItem(name: "tl", value: translateLang), URLQueryItem(name: "dt", value: "t")]
+        guard let url = c.url else { return nil }
+        var req = URLRequest(url: url, timeoutInterval: 20); req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+        var qc = URLComponents(); qc.queryItems = [URLQueryItem(name: "q", value: q)]
+        req.httpBody = qc.percentEncodedQuery?.data(using: .utf8)
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard code == 200 else {
+                translateStatus = code == 429 ? "谷歌翻译被限流（429），稍等或换微软/AI" : "谷歌翻译失败（HTTP \(code)），换个引擎试试"
+                return nil
+            }
+            guard let obj = try? JSONSerialization.jsonObject(with: data) as? [Any],
+                  let segs = obj.first as? [[Any]] else { translateStatus = "谷歌翻译返回格式不对，换个引擎试试"; return nil }
+            let out = segs.compactMap { $0.first as? String }.joined()
+            return out.isEmpty ? nil : out
+        } catch {
+            translateStatus = "谷歌翻译连不上：\(error.localizedDescription)"
+            return nil
         }
-        var req = URLRequest(url: url); req.httpMethod = "POST"
+    }
+    private func microsoftToken() async -> String? {
+        if !msToken.isEmpty && Date() < msTokenExpiry { return msToken }
+        guard let url = URL(string: "https://edge.microsoft.com/translate/auth") else { return nil }
+        var req = URLRequest(url: url, timeoutInterval: 15)
+        req.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36 Edg/120.0", forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let tok = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              tok.split(separator: ".").count == 3 else { return nil }
+        msToken = tok; msTokenExpiry = Date().addingTimeInterval(480)
+        return tok
+    }
+    private func microsoftTranslate(_ q: String) async -> String? {
+        // 正确流程：先取 Edge 免费 JWT，再调 api-edge 认知翻译接口（旧版地址/无令牌必失败）
+        guard let tok = await microsoftToken() else {
+            translateStatus = "微软翻译取不到令牌（网络/地区限制），换谷歌/AI 试试"; return nil
+        }
+        let to = translateLang == "zh-CN" ? "zh-Hans" : (translateLang == "zh-TW" ? "zh-Hant" : translateLang)
+        guard let url = URL(string: "https://api-edge.cognitive.microsofttranslator.com/translate?api-version=3.0&to=\(to)") else { return nil }
+        var req = URLRequest(url: url, timeoutInterval: 20); req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("Bearer \(aiKey)", forHTTPHeaderField: "Authorization")
-        let body: [String: Any] = ["model": aiModel, "temperature": 0.2, "messages": [
-            ["role": "system", "content": "你是翻译引擎。把用户文本翻译为\(translateLang)，只输出译文，保留 @@@ 分隔符原样，不要解释。"],
+        req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: [["Text": q]])
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if code == 401 || code == 403 { msToken = ""; msTokenExpiry = .distantPast }
+            guard code == 200 else { translateStatus = "微软翻译失败（HTTP \(code)），换个引擎试试"; return nil }
+            guard let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+                  let tr = arr.first?["translations"] as? [[String: Any]],
+                  let text = tr.first?["text"] as? String, !text.isEmpty else {
+                translateStatus = "微软翻译返回格式不对，换个引擎试试"; return nil
+            }
+            return text
+        } catch {
+            translateStatus = "微软翻译连不上：\(error.localizedDescription)"
+            return nil
+        }
+    }
+    // 规范化 AI 接口地址：容忍没填 /v1、填了完整 /chat/completions、多余斜杠/空格
+    func aiEndpoint() -> URL? {
+        var base = aiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        while base.hasSuffix("/") { base = String(base.dropLast()) }
+        if base.isEmpty { base = "https://freeapi.dgbmc.top/v1" }
+        if !base.contains("://") { base = "https://" + base }
+        if base.hasSuffix("/chat/completions") { return URL(string: base) }
+        if URL(string: base)?.path.isEmpty ?? true { base += "/v1" }
+        return URL(string: base + "/chat/completions")
+    }
+    private func aiTranslate(_ q: String) async -> String? {
+        let key = aiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = aiModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else {
+            translateStatus = "AI 翻译还没填密钥：去「···菜单 → 设置 → 翻译」填 API 密钥"
+            return nil
+        }
+        guard !model.isEmpty, let url = aiEndpoint() else {
+            translateStatus = "AI 翻译配置不对：检查设置里的 API 地址和模型"
+            return nil
+        }
+        var req = URLRequest(url: url, timeoutInterval: 60); req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        let langName = ["zh-CN": "简体中文", "zh-TW": "繁體中文", "en": "English", "ja": "日本語", "ko": "한국어"][translateLang] ?? translateLang
+        let body: [String: Any] = ["model": model, "temperature": 0.2, "stream": false, "messages": [
+            ["role": "system", "content": "你是翻译引擎。把用户文本翻译为\(langName)，只输出译文，保留 @@@ 分隔符原样和数量，不要解释、不要加引号。"],
             ["role": "user", "content": q]]]
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        guard let (data, _) = try? await URLSession.shared.data(for: req),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let choices = obj["choices"] as? [[String: Any]],
-              let msg = choices.first?["message"] as? [String: Any],
-              let text = msg["content"] as? String else { return q }
-        return text
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            guard code == 200 else {
+                let msg = ((obj?["error"] as? [String: Any])?["message"] as? String) ?? String(data: data, encoding: .utf8)?.prefix(120).description ?? ""
+                translateStatus = code == 401 || code == 403
+                    ? "AI 翻译密钥不对（HTTP \(code)）：去设置检查 API 密钥"
+                    : "AI 翻译失败（HTTP \(code)）\(msg.isEmpty ? "" : "：\(msg)")"
+                return nil
+            }
+            guard let choices = obj?["choices"] as? [[String: Any]],
+                  let msg = choices.first?["message"] as? [String: Any] else {
+                translateStatus = "AI 翻译返回格式不对，检查模型是否支持聊天接口"; return nil
+            }
+            if let text = msg["content"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return text }
+            if let parts = msg["content"] as? [[String: Any]] { // 部分接口 content 是分段数组
+                let text = parts.compactMap { $0["text"] as? String }.joined()
+                if !text.isEmpty { return text }
+            }
+            translateStatus = "AI 翻译返回空译文，换个模型试试"
+            return nil
+        } catch {
+            translateStatus = "AI 翻译连不上接口：\(error.localizedDescription)"
+            return nil
+        }
+    }
+    func testAI() {
+        aiTestStatus = "测试中…"
+        Task { @MainActor in
+            let saved = translateStatus
+            if let out = await aiTranslate("Hello, world") {
+                aiTestStatus = "接口通了，译文：\(out.prefix(40))"
+            } else {
+                aiTestStatus = translateStatus
+            }
+            translateStatus = saved
+        }
     }
     func clearBrowsingData() {
         data.history = []; save()
