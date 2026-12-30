@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import WebKit
 import Combine
 import UIKit
@@ -337,8 +338,11 @@ address = displayAddress
         wv.load(URLRequest(url: url))
     }
     func newTab(_ url: String = "", isPrivate: Bool = false) {
-        data.tabs.append(TabState(url: url, isPrivate: isPrivate))
-        data.activeTab = data.tabs.count - 1; save()
+        withAnimation(.orangeSpring) {
+            data.tabs.append(TabState(url: url, isPrivate: isPrivate))
+            data.activeTab = data.tabs.count - 1
+        }
+        save()
         address = displayAddress; pageTitle = ""; faviconURL = nil; videos = []
         if !url.isEmpty { navigate(url) }
     }
@@ -360,7 +364,8 @@ address = displayAddress
     func switchTab(_ i: Int) {
         captureSnapshot()
         guard data.tabs.indices.contains(i) else { return }
-        data.activeTab = i; save()
+        withAnimation(.orangeSpring) { data.activeTab = i }
+        save()
         if #available(iOS 18.4, *), let host = webExtHost as? OrangeWebExtensionHost, let t = activeTab {
             host.didActivateTab(t.id)
         }
@@ -385,7 +390,7 @@ address = displayAddress
         if #available(iOS 18.4, *), let host = webExtHost as? OrangeWebExtensionHost {
             host.didCloseTab(closedID)
         }
-        data.tabs.remove(at: i)
+        withAnimation(.orangeSpring) { data.tabs.remove(at: i) }
         if data.tabs.isEmpty {
             // 没有其他标签：自动新建起始页并设为当前页，界面随即进入起始页。
             data.tabs = [TabState()]; data.activeTab = 0
@@ -393,8 +398,8 @@ address = displayAddress
             canBack = false; canForward = false; isLoading = false; progress = 0
             isTranslated = false; translateStatus = ""
         }
-        else if i < data.activeTab { data.activeTab -= 1 }
-        else { data.activeTab = min(data.activeTab, data.tabs.count - 1) }
+        else if i < data.activeTab { withAnimation(.orangeSpring) { data.activeTab -= 1 } }
+        else { withAnimation(.orangeSpring) { data.activeTab = min(data.activeTab, data.tabs.count - 1) } }
         save(); address = displayAddress
         if wasActive {
             pageTitle = activeTab?.title ?? ""; faviconURL = nil; videos = []

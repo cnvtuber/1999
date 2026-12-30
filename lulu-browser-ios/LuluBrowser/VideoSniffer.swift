@@ -104,12 +104,21 @@ ProgressView(value: progress).tint(.orange)
                         }
                     }
                 }
-                if !message.isEmpty { Text(message).font(.caption).foregroundColor(.orange) }
+                if !message.isEmpty {
+                    Text(message).font(.caption).foregroundColor(.orange)
+                        .transition(.opacity.combined(with: .offset(y: -4)))
+                }
             }
             .navigationTitle("视频嗅探（\(store.videos.count)）")
+            .animation(.orangeSpring, value: store.sniffEnabled)
+            .animation(.orangeSpring, value: store.videos.map(\.id))
+            .animation(.orangeSpring, value: progress >= 0)
+            .animation(.orangeSpring, value: message)
             .toolbar { Button("清空") { store.videos = [] } }
             .sheet(item: $playing) { v in
-                if let u = URL(string: v.url) { PlayerSheet(url: u) }
+                if let u = URL(string: v.url) {
+                    PlayerSheet(url: u).softAppear().presentationDragIndicator(.visible)
+                }
             }
         }
     }
@@ -213,10 +222,12 @@ struct PlayerSheet: View {
             HStack(spacing: 10) {
                 Text("倍速").font(.caption).foregroundColor(.secondary)
                 ForEach([Float(0.5), 1.0, 1.25, 1.5, 2.0], id: \.self) { r in
-                    Button("\(r == 1.0 ? "1" : String(format: "%g", r))x") { rate = r }
+                    Button("\(r == 1.0 ? "1" : String(format: "%g", r))x") { withAnimation(.orangeSpring) { rate = r } }
                         .font(.caption.bold())
                         .padding(.horizontal, 10).padding(.vertical, 6)
                         .background(rate == r ? Theme.accent : Color(.secondarySystemBackground))
+                        .scaleEffect(rate == r ? 1.08 : 1)
+                        .animation(.orangePress, value: rate)
                         .foregroundColor(rate == r ? .white : .primary)
                         .clipShape(Capsule())
                 }

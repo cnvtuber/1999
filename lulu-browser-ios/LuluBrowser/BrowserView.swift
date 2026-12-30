@@ -15,6 +15,58 @@ enum Theme {
     })
 }
 
+// MARK: - 柔和 iOS 动画（统一 spring，避免僵硬跳变）
+extension Animation {
+    /// 页面/弹窗/横幅等大过渡：柔和弹性，不晃
+    static var orangeSpring: Animation { .spring(response: 0.42, dampingFraction: 0.84, blendDuration: 0.08) }
+    /// 按钮按压/小控件：跟手、回弹干脆
+    static var orangePress: Animation { .spring(response: 0.30, dampingFraction: 0.66, blendDuration: 0.05) }
+    /// 起始页/菜单逐项出现
+    static var orangeAppear: Animation { .spring(response: 0.50, dampingFraction: 0.82, blendDuration: 0.10) }
+    /// 标签切换/分页胶囊滑动
+    static var orangeSlide: Animation { .spring(response: 0.38, dampingFraction: 0.86, blendDuration: 0.06) }
+}
+
+/// 按钮按压弹性：按下轻缩+变淡，松手 spring 回弹（iOS 原生手感）
+struct SoftPressButtonStyle: ButtonStyle {
+    var scale: CGFloat = 0.94
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? scale : 1)
+            .opacity(configuration.isPressed ? 0.72 : 1)
+            .animation(.orangePress, value: configuration.isPressed)
+    }
+}
+
+/// 卡片按压：缩得更轻，适合大面积卡片/快捷方式
+struct SoftCardButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.965 : 1)
+            .opacity(configuration.isPressed ? 0.85 : 1)
+            .animation(.orangePress, value: configuration.isPressed)
+    }
+}
+
+/// 出现动画：淡入+轻微上浮+缩放，可带延迟做逐项 stagger
+struct SoftAppear: ViewModifier {
+    var delay: Double = 0
+    @State private var shown = false
+    func body(content: Content) -> some View {
+        content
+            .opacity(shown ? 1 : 0)
+            .offset(y: shown ? 0 : 14)
+            .scaleEffect(shown ? 1 : 0.97)
+            .onAppear {
+                withAnimation(Animation.orangeAppear.delay(delay)) { shown = true }
+            }
+    }
+}
+
+extension View {
+    func softAppear(delay: Double = 0) -> some View { modifier(SoftAppear(delay: delay)) }
+}
+
 struct OrangeLogo: View {
     var size: CGFloat = 34
     var body: some View {
@@ -39,7 +91,7 @@ struct FaviconView: View {
     var size: CGFloat = 18
     var body: some View {
         if let s = urlString, let u = URL(string: s) {
-            AsyncImage(url: u) { img in img.resizable().scaledToFit() }
+            AsyncImage(url: u, transaction: Transaction(animation: .orangeSpring)) { img in img.resizable().scaledToFit() }
             placeholder: { Image(systemName: "globe").foregroundColor(.secondary) }
             .frame(width: size, height: size)
         } else {
@@ -91,14 +143,19 @@ struct BrowserView: View {
                         .background(Theme.accent).clipShape(Capsule())
                         .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
                 }
+                .buttonStyle(SoftPressButtonStyle(scale: 0.95))
                 .disabled(store.extInstalling)
                 .opacity(store.extInstalling ? 0.75 : 1)
+                .animation(.orangeSpring, value: store.extInstalling)
+                .animation(.orangeSpring, value: store.extInstallMessage)
                 .padding(.bottom, 16)
             }
+            .transition(.move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.92, anchor: .bottom)))
             .zIndex(20)
         }
     }
     @ViewBuilder func sheetContent(_ kind: SheetKind) -> some View {
+        Group {
         switch kind {
         case .tabs: TabsSheet(initialPrivate: store.isPrivate).environmentObject(store)
         case .bookmarks: BookmarksSheet().environmentObject(store)
@@ -110,43 +167,69 @@ struct BrowserView: View {
         case .settings: SettingsSheet().environmentObject(store)
         case .extensions: ExtensionsSheet().environmentObject(store)
         }
+        }
+        .softAppear()
+        .presentationDragIndicator(.visible)
     }
     var body: some View {
         VStack(spacing: 0) {
             // 起始页只留页内搜索框，不再与顶部地址栏重复
             if !store.isNewTabPage {
                 addressBar
+                    .transition(.move(edge: .top).combined(with: .opacity))
                 if store.isLoading || (store.progress > 0 && store.progress < 1) {
                     ProgressView(value: max(store.progress, 0.05)).progressViewStyle(.linear).tint(Theme.accent)
                         .frame(height: 2)
-                } else { Divider() }
+                        .transition(.opacity)
+                        .animation(.easeOut(duration: 0.25), value: store.progress)
+                } else { Divider().transition(.opacity) }
             }
             ZStack(alignment: .top) {
                 // 常驻标签 WebView 层：切换只显示隐藏
                 TabWebViews(store: store)
                 if store.isNewTabPage {
                     NewTabPage(onOpen: { store.navigate($0) }, openSheet: { sheet = $0 }).environmentObject(store)
+                        .id(store.activeTab?.id)
+                        .transition(.opacity.combined(with: .scale(scale: 0.985)).combined(with: .offset(y: 8)))
                 }
                 if editing {
                     let sug = store.suggestions(store.address)
-                    if !sug.isEmpty { suggestionsList(sug) }
+                    if !sug.isEmpty {
+                        suggestionsList(sug)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
                 }
-                if showFind { findBar }
-                if !store.translateStatus.isEmpty { translateBanner }
+                if showFind {
+                    findBar.transition(.move(edge: .top).combined(with: .opacity))
+                }
+                if !store.translateStatus.isEmpty {
+                    translateBanner
+                        .transition(.move(edge: .top).combined(with: .opacity).combined(with: .scale(scale: 0.95, anchor: .top)))
+                }
                 installOverlay
             }
             toolbar
         }
         .background(Color(.systemBackground))
+        .animation(.orangeSpring, value: store.isNewTabPage)
+        .animation(.orangeSpring, value: store.activeTab?.id)
+        .animation(.orangeSpring, value: editing)
+        .animation(.orangeSpring, value: showFind)
+        .animation(.orangeSpring, value: store.translateStatus.isEmpty)
+        .animation(.orangeSpring, value: storeExtID)
+        .animation(.orangeSpring, value: store.isLoading)
+        .buttonStyle(SoftPressButtonStyle())
         .sheet(item: $sheet) { kind in sheetContent(kind) }
         .onChange(of: storeExtID) { _ in if !store.extInstalling { store.extInstallMessage = "" } }
-        .onChange(of: store.findRequested) { v in if v { showFind = true; store.findRequested = false } }
+        .onChange(of: store.findRequested) { v in
+            if v { withAnimation(.orangeSpring) { showFind = true }; store.findRequested = false }
+        }
         .sheet(item: Binding(get: { store.playingURL.map { PlayerItem(url: $0) } },
                              set: { store.playingURL = $0?.url })) { item in
-            PlayerSheet(url: item.url)
+            PlayerSheet(url: item.url).softAppear().presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showShare) {
-            if let u = store.activeURL { ShareSheet(items: [u]) }
+            if let u = store.activeURL { ShareSheet(items: [u]).presentationDragIndicator(.visible) }
         }
     }
     var titleBar: some View {
@@ -182,12 +265,14 @@ struct BrowserView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 4)
                 if !store.isTranslating {
-                    Button { store.translateStatus = "" } label: {
+                    Button { withAnimation(.orangeSpring) { store.translateStatus = "" } } label: {
                         Image(systemName: "xmark.circle.fill").foregroundColor(.secondary)
                     }
                 }
             }
             .padding(.horizontal, 14).padding(.vertical, 9)
+            .animation(.orangeSpring, value: store.translateStatus)
+            .animation(.orangeSpring, value: store.isTranslating)
             .background(.regularMaterial).clipShape(RoundedRectangle(cornerRadius: 14))
             .shadow(color: .black.opacity(0.15), radius: 8, y: 3)
             .padding(.horizontal, 14).padding(.top, 8)
@@ -219,6 +304,8 @@ struct BrowserView: View {
                     .font(.body)
                     .foregroundColor(store.isTranslated ? Theme.accent : .primary)
                     .frame(width: 32, height: 40)
+                    .scaleEffect(store.isTranslated ? 1.12 : 1)
+                    .animation(.orangePress, value: store.isTranslated)
             }
         }
         .accessibilityLabel("翻译此页")
@@ -243,7 +330,7 @@ struct BrowserView: View {
                     .submitLabel(.go)
                     .focused($addressFocused)
                     .onChange(of: addressFocused) { f in
-                        editing = f
+                        withAnimation(.orangeSpring) { editing = f }
                         if f, let u = store.activeURL { store.address = u.absoluteString }
                         if !f { store.address = store.displayAddress }
                     }
@@ -252,20 +339,28 @@ struct BrowserView: View {
                     Button { store.address = "" } label: {
                         Image(systemName: "xmark.circle.fill").foregroundColor(.secondary)
                     }
+                    .transition(.scale(scale: 0.6).combined(with: .opacity))
                 }
             }
             .padding(.horizontal, 12).frame(height: 40)
             .background(Color(.secondarySystemBackground))
             .clipShape(Capsule())
             .overlay(Capsule().stroke(editing ? Theme.accent.opacity(0.6) : Color(.separator).opacity(0.5), lineWidth: 1))
+            .shadow(color: editing ? Theme.accent.opacity(0.18) : .clear, radius: 8, y: 2)
+            .scaleEffect(editing ? 1.012 : 1)
+            .animation(.orangeSpring, value: editing)
+            .animation(.orangeSpring, value: store.isPrivate)
             if editing {
                 Button("取消") { addressFocused = false }
                     .font(.subheadline).foregroundColor(Theme.accent)
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
             } else if !store.isNewTabPage {
                 translateButton
                 Button { if store.isLoading { store.webView?.stopLoading() } else { _ = store.webView?.reload() } } label: {
                     Image(systemName: store.isLoading ? "xmark" : "arrow.clockwise")
                         .font(.body).foregroundColor(.primary).frame(width: 32, height: 40)
+                        .id(store.isLoading)
+                        .transition(.scale(scale: 0.6).combined(with: .opacity))
                 }
                 Button { showShare = true } label: {
                     Image(systemName: "square.and.arrow.up")
@@ -275,6 +370,9 @@ struct BrowserView: View {
         }
         .padding(.horizontal, 12).padding(.vertical, 6)
         .background(Theme.warm)
+        .animation(.orangeSpring, value: editing)
+        .animation(.orangeSpring, value: store.isLoading)
+        .animation(.orangeSpring, value: store.isTranslated)
     }
     func suggestionsList(_ sug: [(title: String, url: String, icon: String)]) -> some View {
         VStack(spacing: 0) {
@@ -303,7 +401,7 @@ struct BrowserView: View {
                 .onSubmit { store.findInPage(findText) }
             Button { store.findInPage(findText, forward: false) } label: { Image(systemName: "chevron.up") }
             Button { store.findInPage(findText) } label: { Image(systemName: "chevron.down") }
-            Button("完成") { showFind = false; findText = "" }.font(.subheadline)
+            Button("完成") { withAnimation(.orangeSpring) { showFind = false }; findText = "" }.font(.subheadline)
         }
         .padding(.horizontal, 14).padding(.vertical, 9)
         .background(.regularMaterial)
@@ -319,13 +417,15 @@ struct BrowserView: View {
                 Image(systemName: "plus").font(.title3.weight(.bold)).foregroundColor(.white)
                     .frame(width: 42, height: 42).background(Theme.accent).clipShape(Circle())
                     .shadow(color: Theme.accent.opacity(0.35), radius: 5, y: 2)
-            }.frame(width: 52)
+            }.buttonStyle(SoftPressButtonStyle(scale: 0.88)).frame(width: 52)
             Spacer()
             Button { sheet = .tabs } label: {
                 ZStack {
                     RoundedRectangle(cornerRadius: 6).stroke(Color.primary, lineWidth: 1.6)
                         .frame(width: 24, height: 24)
                     Text("\(store.data.tabs.filter { $0.isPrivate == store.isPrivate }.count)").font(.caption.bold()).foregroundColor(.primary)
+                        .id(store.data.tabs.filter { $0.isPrivate == store.isPrivate }.count)
+                        .transition(.scale(scale: 0.6).combined(with: .opacity))
                 }.frame(width: 52, height: 44).contentShape(Rectangle())
             }.accessibilityLabel("\(store.isPrivate ? "无痕" : "普通")标签页 \(store.data.tabs.filter { $0.isPrivate == store.isPrivate }.count) 个")
             Spacer()
@@ -334,12 +434,17 @@ struct BrowserView: View {
         .padding(.horizontal, 10).padding(.top, 6).padding(.bottom, 2)
         .background(Theme.warm)
         .overlay(Divider(), alignment: .top)
+        .animation(.orangeSpring, value: store.data.tabs.count)
+        .animation(.orangeSpring, value: store.canBack)
+        .animation(.orangeSpring, value: store.canForward)
     }
     func toolBtn(_ icon: String, _ enabled: Bool, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon).font(.title3).frame(width: 44, height: 44).contentShape(Rectangle())
         }
+        .buttonStyle(SoftPressButtonStyle(scale: 0.86))
         .disabled(!enabled).opacity(enabled ? 1 : 0.3).foregroundColor(.primary)
+        .animation(.orangeSpring, value: enabled)
     }
 }
 
@@ -360,7 +465,9 @@ struct NewTabPage: View {
                     .frame(width: 64, height: 64)
                     .clipShape(RoundedRectangle(cornerRadius: 18))
                     .shadow(color: Theme.accent.opacity(0.25), radius: 10, y: 4)
+                    .softAppear(delay: 0.02)
                 Text("橘子浏览器").font(.system(size: 22, weight: .bold)).foregroundColor(.primary)
+                    .softAppear(delay: 0.07)
                 HStack(spacing: 9) {
                     Image(systemName: "magnifyingglass").foregroundColor(.secondary)
                     TextField("搜索或输入网址", text: $query)
@@ -374,12 +481,14 @@ struct NewTabPage: View {
                 .background(Theme.card).clipShape(Capsule())
                 .overlay(Capsule().stroke(Color(.separator).opacity(0.45), lineWidth: 1))
                 .shadow(color: .black.opacity(0.07), radius: 8, y: 3)
+                .softAppear(delay: 0.12)
                 if store.isPrivate {
                     Label("无痕模式：不记录历史，关闭即清除", systemImage: "eyeglasses")
                         .font(.caption).foregroundColor(.secondary)
                         .padding(.horizontal, 12).padding(.vertical, 7)
                         .overlay(Capsule().stroke(Color.secondary.opacity(0.4),
                                  style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+                        .transition(.scale(scale: 0.9).combined(with: .opacity))
                 }
                 // 常用网站
                 if store.data.shortcuts.isEmpty {
@@ -390,7 +499,7 @@ struct NewTabPage: View {
                             .background(Theme.card).clipShape(RoundedRectangle(cornerRadius: 14))
                             .overlay(RoundedRectangle(cornerRadius: 14)
                                 .stroke(Theme.accent.opacity(0.45), style: StrokeStyle(lineWidth: 1, dash: [5, 4])))
-                    }.buttonStyle(.plain)
+                    }.buttonStyle(SoftCardButtonStyle()).softAppear(delay: 0.18)
                 } else {
                 LazyVGrid(columns: cols, spacing: 16) {
                     ForEach(store.data.shortcuts) { s in
@@ -404,7 +513,8 @@ struct NewTabPage: View {
                                 Text(s.title).font(.caption).foregroundColor(.primary).lineLimit(1).frame(height: 16)
                             }.frame(width: 68).contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(SoftCardButtonStyle())
+                        .transition(.scale(scale: 0.85).combined(with: .opacity))
                         .contextMenu {
                             Button(role: .destructive) {
                                 store.data.shortcuts.removeAll { $0.id == s.id }; store.save()
@@ -421,8 +531,10 @@ struct NewTabPage: View {
                                     .stroke(Theme.accent.opacity(0.45), style: StrokeStyle(lineWidth: 1, dash: [5, 4])))
                             Text("添加").font(.caption).foregroundColor(.primary).frame(height: 16)
                         }.frame(width: 68).contentShape(Rectangle())
-                    }.buttonStyle(.plain)
+                    }.buttonStyle(SoftCardButtonStyle())
                 }
+                .softAppear(delay: 0.18)
+                .animation(.orangeSpring, value: store.data.shortcuts.map(\.id))
                 }
                 // 快捷卡片
                 HStack(spacing: 10) {
@@ -431,6 +543,7 @@ struct NewTabPage: View {
                     card("eyeglasses", "无痕") { store.newTab(isPrivate: true) }
                     card("arrow.down.circle.fill", "下载") { openSheet(.downloads) }
                 }
+                .softAppear(delay: 0.24)
                 if !store.data.history.isEmpty && !store.isPrivate {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("最近访问").font(.headline)
@@ -448,14 +561,19 @@ struct NewTabPage: View {
                                 .background(Theme.card)
                                 .clipShape(RoundedRectangle(cornerRadius: 14))
                             }
+                            .buttonStyle(SoftCardButtonStyle())
+                            .transition(.opacity.combined(with: .offset(y: 8)))
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading)
+                    .softAppear(delay: 0.30)
+                    .transition(.opacity.combined(with: .offset(y: 10)))
                 }
                 Spacer()
             }
             .padding(.horizontal, 20)
         }
         .background(store.isPrivate ? Color(red: 0.07, green: 0.07, blue: 0.08) : Theme.warm)
+        .animation(.orangeSpring, value: store.isPrivate)
         .preferredColorScheme(store.isPrivate ? .dark : nil)
         .alert("添加快捷方式", isPresented: $showAdd) {
             TextField("名称", text: $newTitle)
@@ -483,6 +601,7 @@ struct NewTabPage: View {
             .clipShape(RoundedRectangle(cornerRadius: 17))
             .shadow(color: .black.opacity(0.05), radius: 4, y: 2)
         }
+        .buttonStyle(SoftCardButtonStyle())
     }
     func favicon(_ s: String) -> String? {
         guard let host = URL(string: s)?.host else { return nil }

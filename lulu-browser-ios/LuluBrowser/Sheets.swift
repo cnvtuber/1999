@@ -7,6 +7,7 @@ struct TabsSheet: View {
     @State var query = ""
     // Chrome 式分页：普通 / 无痕各自一页，打开时落在当前标签所属分页
     @State var showPrivate: Bool
+    @Namespace var pagePill
     init(initialPrivate: Bool = false) { _showPrivate = State(initialValue: initialPrivate) }
     let cols = [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)]
     var normalCount: Int { store.data.tabs.filter { !$0.isPrivate }.count }
@@ -45,10 +46,11 @@ struct TabsSheet: View {
                             .padding(.horizontal, 10).frame(height: 38)
                             .background(Color.black).clipShape(Capsule())
                             .overlay(Capsule().stroke(Color.white.opacity(0.35), lineWidth: 1))
+                            .transition(.scale(scale: 0.8).combined(with: .opacity))
                     }
                 }.padding(.horizontal, 16).padding(.vertical, 10)
                 if shown.isEmpty {
-                    emptyState
+                    emptyState.transition(.opacity.combined(with: .scale(scale: 0.97)))
                 } else {
                 ScrollView {
                     LazyVGrid(columns: cols, spacing: 14) {
@@ -71,7 +73,7 @@ struct TabsSheet: View {
                                             .frame(width: 30, height: 30)
                                             .background(Color(.secondarySystemBackground)).clipShape(Circle())
                                             .contentShape(Circle())
-                                    }.buttonStyle(.borderless)
+                                    }.buttonStyle(SoftPressButtonStyle(scale: 0.82))
                                 }.padding(9)
                                 ZStack(alignment: .bottomLeading) {
                                     if let d = store.snapshots[tab.id.uuidString], let img = UIImage(data: d) {
@@ -106,10 +108,15 @@ struct TabsSheet: View {
                             .shadow(color: .black.opacity(0.07), radius: 5, y: 2)
                             .overlay(RoundedRectangle(cornerRadius: 16)
                                 .stroke(i == store.data.activeTab ? Theme.accent : Color.clear, lineWidth: 2.5))
+                            .scaleEffect(i == store.data.activeTab ? 1 : 0.985)
                             .contentShape(Rectangle())
+                            .transition(.scale(scale: 0.88).combined(with: .opacity))
                         }
                     }.padding(16)
+                    .animation(.orangeSpring, value: shown.map(\.1.id))
+                    .animation(.orangeSpring, value: store.data.activeTab)
                 }
+                .transition(.opacity.combined(with: .offset(y: 10)))
                 }
                 HStack {
                     Spacer()
@@ -121,6 +128,7 @@ struct TabsSheet: View {
                             .overlay(Circle().stroke(Color.white.opacity(showPrivate ? 0.35 : 0), lineWidth: 1))
                             .shadow(color: (showPrivate ? Color.black : Theme.accent).opacity(0.35), radius: 6, y: 3)
                     }
+                    .buttonStyle(SoftPressButtonStyle(scale: 0.88))
                     .accessibilityLabel(showPrivate ? "新建无痕标签" : "新建标签")
                     Spacer()
                     Button("完成") { dismiss() }.font(.subheadline.bold()).foregroundColor(Theme.accent)
@@ -134,28 +142,35 @@ struct TabsSheet: View {
             .navigationBarTitleDisplayMode(.inline)
         }
         .preferredColorScheme(showPrivate ? .dark : nil)
-        .animation(.easeInOut(duration: 0.2), value: showPrivate)
+        .animation(.orangeSlide, value: showPrivate)
+        .animation(.orangeSpring, value: currentCount)
         .onChange(of: showPrivate) { _ in query = "" }
         .onAppear { store.captureSnapshot() }
     }
     func pageTab(isPrivate: Bool, icon: String, title: String, count: Int) -> some View {
         let selected = showPrivate == isPrivate
-        return Button { showPrivate = isPrivate } label: {
+        return Button { withAnimation(.orangeSlide) { showPrivate = isPrivate } } label: {
             HStack(spacing: 6) {
                 Image(systemName: icon)
                 Text(title).font(.subheadline.bold())
                 Text("\(count)").font(.caption.bold())
+                    .id(count).transition(.scale(scale: 0.6).combined(with: .opacity))
                     .padding(.horizontal, 7).padding(.vertical, 2)
                     .background(selected ? Color.white.opacity(0.25) : Color(.tertiarySystemBackground))
                     .clipShape(Capsule())
             }
             .foregroundColor(selected ? .white : .primary)
             .frame(maxWidth: .infinity).frame(height: 38)
-            .background(selected ? (isPrivate ? Color.black : Theme.accent) : Color.clear)
+            .background {
+                if selected {
+                    Capsule().fill(isPrivate ? Color.black : Theme.accent)
+                        .matchedGeometryEffect(id: "tabPagePill", in: pagePill)
+                }
+            }
             .clipShape(Capsule())
             .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(SoftPressButtonStyle(scale: 0.96))
         .accessibilityLabel("\(title)标签页 \(count) 个")
     }
     var emptyState: some View {
@@ -184,6 +199,7 @@ struct TabsSheet: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(24)
+        .softAppear()
     }
 }
 
@@ -247,6 +263,7 @@ struct BookmarksSheet: View {
                         }
                         if !pasteHint.isEmpty {
                             Text(pasteHint).font(.caption).foregroundColor(.orange)
+                                .transition(.opacity.combined(with: .offset(y: -4)))
                         }
                         TextField("Google OAuth iOS Client ID", text: $store.googleSync.clientID)
                             .autocapitalization(.none).disableAutocorrection(true).font(.caption)
@@ -261,7 +278,10 @@ struct BookmarksSheet: View {
                     Button("导出收藏 HTML") {
                         exportDoc = BookmarkExportDoc(text: BookmarkIO.exportHTML(store.data.bookmarks))
                     }
-                    if !message.isEmpty { Text(message).font(.caption).foregroundColor(.orange) }
+                    if !message.isEmpty {
+                        Text(message).font(.caption).foregroundColor(.orange)
+                            .transition(.opacity.combined(with: .offset(y: -4)))
+                    }
                 }
                 Section("收藏夹（\(store.data.bookmarks.count)）") {
                     ForEach(store.data.bookmarks) { b in
@@ -277,6 +297,11 @@ struct BookmarksSheet: View {
                 }
             }
             .navigationTitle("收藏夹")
+            .animation(.orangeSpring, value: store.googleSync.signedIn)
+            .animation(.orangeSpring, value: pasteHint)
+            .animation(.orangeSpring, value: message)
+            .animation(.orangeSpring, value: copiedBundleID)
+            .animation(.orangeSpring, value: store.data.bookmarks.map(\.id))
             .fileImporter(isPresented: $showImport, allowedContentTypes: [.html, .json, .plainText]) { result in
                 guard case .success(let url) = result, url.startAccessingSecurityScopedResource(),
                       let data = try? Data(contentsOf: url) else { return }
@@ -330,6 +355,7 @@ struct MenuSheet: View {
                         item("puzzlepiece.extension", "扩展") { open(.extensions) }
                         item("gearshape", "设置") { open(.settings) }
                     }
+                    .softAppear(delay: 0.03)
                     List {
                         Section {
                             row(store.isBookmarked ? "star.fill" : "star",
@@ -348,9 +374,11 @@ struct MenuSheet: View {
                             HStack {
                                 Label("字体大小", systemImage: "textformat.size")
                                 Spacer()
-                                Button { store.fontScale = max(0.8, store.fontScale - 0.1) } label: { Image(systemName: "minus.circle") }
+                                Button { withAnimation(.orangeSpring) { store.fontScale = max(0.8, store.fontScale - 0.1) } } label: { Image(systemName: "minus.circle") }
                                 Text("\(Int(store.fontScale * 100))%").font(.caption).frame(width: 44)
-                                Button { store.fontScale = min(1.6, store.fontScale + 0.1) } label: { Image(systemName: "plus.circle") }
+                                    .id(Int(store.fontScale * 100))
+                                    .transition(.scale(scale: 0.7).combined(with: .opacity))
+                                Button { withAnimation(.orangeSpring) { store.fontScale = min(1.6, store.fontScale + 0.1) } } label: { Image(systemName: "plus.circle") }
                             }
                             row("magnifyingglass", "页内查找") { store.findRequested = true; dismiss() }
                             row("character.book.closed", store.isTranslated ? "显示原文" : "翻译此页（\(store.engineName)）") { store.translatePage(); dismiss() }
@@ -381,11 +409,15 @@ struct MenuSheet: View {
                     }
                     .frame(minHeight: 420)
                     .scrollDisabled(true)
+                    .softAppear(delay: 0.10)
+                    .animation(.orangeSpring, value: copied)
+                    .animation(.orangeSpring, value: store.isBookmarked)
+                    .animation(.orangeSpring, value: store.fontScale)
                 }.padding(.top, 16)
             }
             .navigationTitle("菜单")
             .sheet(isPresented: $showShare) {
-                if let u = store.activeURL { ShareSheet(items: [u]) }
+                if let u = store.activeURL { ShareSheet(items: [u]).presentationDragIndicator(.visible) }
             }
         }
     }
@@ -399,6 +431,7 @@ struct MenuSheet: View {
                 Text(title).font(.caption).foregroundColor(.primary)
             }
         }
+        .buttonStyle(SoftCardButtonStyle())
     }
     func row(_ icon: String, _ title: String, _ action: @escaping () -> Void) -> some View {
         Button(action: action) { Label(title, systemImage: icon).foregroundColor(.primary) }
@@ -428,6 +461,7 @@ struct HistorySheet: View {
                 .onDelete { store.data.history.remove(atOffsets: $0); store.save() }
             }
             .navigationTitle("历史记录")
+            .animation(.orangeSpring, value: store.data.history.map(\.id))
             .toolbar {
                 Button("清除全部", role: .destructive) { store.data.history = []; store.save() }
             }
@@ -464,6 +498,7 @@ struct DownloadsSheet: View {
                 .onDelete { store.data.downloads.remove(atOffsets: $0); store.save() }
             }
             .navigationTitle("下载")
+            .animation(.orangeSpring, value: store.data.downloads.map(\.id))
             .sheet(item: Binding(get: { shareFile.map { ShareFile(url: $0) } }, set: { shareFile = $0?.url })) { f in
                 ShareSheet(items: [f.url])
             }
@@ -517,6 +552,7 @@ struct SettingsSheet: View {
                         }.disabled(store.aiModelsLoading)
                         if !store.aiModelsStatus.isEmpty {
                             Text(store.aiModelsStatus).font(.caption).foregroundColor(.secondary)
+                                .transition(.opacity.combined(with: .offset(y: -4)))
                         }
                         if !store.aiModels.isEmpty {
                             Picker("选择模型", selection: $store.aiModel) {
@@ -535,6 +571,7 @@ struct SettingsSheet: View {
                         }.disabled(store.aiTesting)
                         if !store.aiTestStatus.isEmpty {
                             Text(store.aiTestStatus).font(.caption).foregroundColor(.secondary)
+                                .transition(.opacity.combined(with: .offset(y: -4)))
                         }
                     }
                     Picker("目标语言", selection: $store.translateLang) {
@@ -548,10 +585,13 @@ struct SettingsSheet: View {
                 Section("数据") {
                     Button("清除历史记录", role: .destructive) { store.data.history = []; store.save(); cleared = true }
                     Button("清除缓存与 Cookie", role: .destructive) { store.clearBrowsingData(); cleared = true }
-                    if cleared { Text("已清除").font(.caption).foregroundColor(.green) }
+                    if cleared {
+                        Text("已清除").font(.caption).foregroundColor(.green)
+                            .transition(.scale(scale: 0.85).combined(with: .opacity))
+                    }
                 }
                 Section("关于") {
-                    LabeledContent("橘子浏览器", value: "1.1.20 (24)")
+                    LabeledContent("橘子浏览器", value: "1.1.21 (25)")
                     LabeledContent("内核", value: "WebKit")
                     NavigationLink("隐私说明") {
                         ScrollView {
@@ -562,6 +602,14 @@ struct SettingsSheet: View {
                 }
             }
             .navigationTitle("设置")
+            .animation(.orangeSpring, value: store.translateEngine)
+            .animation(.orangeSpring, value: store.aiModels.count)
+            .animation(.orangeSpring, value: store.aiModelsStatus)
+            .animation(.orangeSpring, value: store.aiTestStatus)
+            .animation(.orangeSpring, value: store.aiTesting)
+            .animation(.orangeSpring, value: store.aiModelsLoading)
+            .animation(.orangeSpring, value: cleared)
+            .animation(.orangeSpring, value: store.appearance)
         }
     }
 }
@@ -621,11 +669,19 @@ struct ScriptsSheet: View {
                             .autocapitalization(.none).disableAutocorrection(true)
                         Button("安装") { Task { await installFromLink() } }
                     }
-                    if !message.isEmpty { Text(message).font(.caption).foregroundColor(.orange) }
+                    if !message.isEmpty {
+                        Text(message).font(.caption).foregroundColor(.orange)
+                            .transition(.opacity.combined(with: .offset(y: -4)))
+                    }
                 }
             }
             .navigationTitle("油猴脚本")
-            .sheet(item: $editing) { s in ScriptEditor(script: s).environmentObject(store) }
+            .animation(.orangeSpring, value: store.data.scripts.map(\.id))
+            .animation(.orangeSpring, value: message)
+            .sheet(item: $editing) { s in
+                ScriptEditor(script: s).environmentObject(store)
+                    .softAppear().presentationDragIndicator(.visible)
+            }
             .fileImporter(isPresented: $showImport, allowedContentTypes: [.javaScript, .plainText]) { result in
                 if case .success(let url) = result,
                    url.startAccessingSecurityScopedResource(),

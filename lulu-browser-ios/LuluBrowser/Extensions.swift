@@ -767,7 +767,10 @@ let cats = ["全部", "工具", "外观", "阅读"]
                     }
                     Text("示例（uBlock Origin Lite）：https://chromewebstore.google.com/detail/ddkjiahejlhfcafbddmgiahcphecmpfh")
                         .font(.caption2).foregroundColor(.secondary)
-                    if !message.isEmpty { Text(message).font(.caption).foregroundColor(Theme.accent) }
+                    if !message.isEmpty {
+                        Text(message).font(.caption).foregroundColor(Theme.accent)
+                            .transition(.opacity.combined(with: .offset(y: -4)))
+                    }
 if !store.extInstallMessage.isEmpty {
                         Text(store.extInstallMessage).font(.caption).foregroundColor(Theme.accent)
                     }
@@ -844,13 +847,19 @@ if !ext.popupHTML.isEmpty || ExtensionInstaller.packageURL(ext.packageDir) != ni
             }
             .searchable(text: $query, prompt: "搜索扩展")
             .navigationTitle("扩展")
+            .animation(.orangeSpring, value: category)
+            .animation(.orangeSpring, value: message)
+            .animation(.orangeSpring, value: store.data.extensions.map(\.id))
+            .animation(.orangeSpring, value: store.extInstallMessage)
             .fileImporter(isPresented: $showImport, allowedContentTypes: [.zip, .data]) { result in
                 guard case .success(let url) = result, url.startAccessingSecurityScopedResource(),
                       let data = try? Data(contentsOf: url) else { return }
                 url.stopAccessingSecurityScopedResource()
                 install(data: data, extID: "")
             }
-            .sheet(item: $popupExt) { ext in ExtensionPopup(ext: ext) }
+            .sheet(item: $popupExt) { ext in
+                ExtensionPopup(ext: ext).softAppear().presentationDragIndicator(.visible)
+            }
         }
     }
     func install(data: Data, extID: String) {
@@ -896,8 +905,10 @@ struct ExtensionPopup: View {
                         Button("重新加载") { blank = false; reloadToken += 1 }
                             .buttonStyle(.borderedProminent).tint(Theme.accent)
                     }.padding(24)
+                    .transition(.opacity.combined(with: .scale(scale: 0.95)))
                 }
             }
+            .animation(.orangeSpring, value: blank)
             .navigationTitle(ext.name)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("重载") { blank = false; reloadToken += 1 } }

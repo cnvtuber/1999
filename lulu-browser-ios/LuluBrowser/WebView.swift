@@ -5,20 +5,61 @@ import WebKit
 // 视频播放、表单、滚动位置全部保留。仅关闭标签时销毁。
 struct TabWebViews: UIViewRepresentable {
     @ObservedObject var store: Store
+    final class Coord { var lastActiveID: UUID? }
+    func makeCoordinator() -> Coord { Coord() }
     func makeUIView(context: Context) -> UIView {
         let v = UIView(); v.backgroundColor = .systemBackground; return v
     }
     func updateUIView(_ v: UIView, context: Context) {
         let activeID = store.activeTab?.id
-        for (id, wv) in store.tabWebViews {
-            if wv.superview !== v {
-                wv.frame = v.bounds
-                wv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-                v.addSubview(wv)
-            }
-            wv.isHidden = id != activeID
+        for (id, wv) in store.tabWebViews where wv.superview !== v {
+            wv.frame = v.bounds
+            wv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            v.addSubview(wv)
+            if id != activeID { wv.isHidden = true }
         }
-        if let id = activeID, let wv = store.tabWebViews[id] { v.bringSubviewToFront(wv) }
+        let coord = context.coordinator
+        guard coord.lastActiveID != activeID else {
+            // 同一标签的常规刷新：只保证当前页可见，不打断进行中的过渡
+            if let id = activeID, let wv = store.tabWebViews[id], wv.alpha >= 1 {
+                wv.isHidden = false; v.bringSubviewToFront(wv)
+            }
+            return
+        }
+        let oldWV = coord.lastActiveID.flatMap { store.tabWebViews[$0] }
+        coord.lastActiveID = activeID
+        guard let id = activeID, let newWV = store.tabWebViews[id] else {
+            // 切到起始页（无 WebView）：旧页柔和淡出，起始页由 SwiftUI 过渡接管
+            if let oldWV, !oldWV.isHidden {
+                UIView.animate(withDuration: 0.28, delay: 0,
+                               options: [.curveEaseOut, .beginFromCurrentState]) {
+                    oldWV.alpha = 0
+                } completion: { _ in
+                    oldWV.isHidden = true; oldWV.alpha = 1; oldWV.transform = .identity
+                }
+            }
+            return
+        }
+        // 标签切换：新页淡入+轻微放大回正，旧页淡出，spring 曲线不僵硬
+        newWV.isHidden = false
+        newWV.alpha = 0
+        newWV.transform = CGAffineTransform(scaleX: 0.985, y: 0.985)
+        v.bringSubviewToFront(newWV)
+        UIView.animate(withDuration: 0.40, delay: 0,
+                       usingSpringWithDamping: 0.86, initialSpringVelocity: 0.4,
+                       options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction]) {
+            newWV.alpha = 1
+            newWV.transform = .identity
+            if let oldWV, oldWV !== newWV { oldWV.alpha = 0 }
+        } completion: { _ in
+            newWV.alpha = 1; newWV.transform = .identity
+            if let oldWV, oldWV !== newWV {
+                oldWV.isHidden = true; oldWV.alpha = 1; oldWV.transform = .identity
+            }
+            for (tid, wv) in store.tabWebViews where tid != id && wv !== oldWV {
+                wv.isHidden = true
+            }
+        }
     }
 }
 
