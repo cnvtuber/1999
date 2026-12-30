@@ -25,5 +25,6 @@ targets:
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           OUT=$(xcrun swiftc -sdk "$SDK" -target arm64-apple-ios16.0 -swift-version 5 -typecheck "$SRCROOT"/LuluBrowser/*.swift 2>&1)
           CODE=$?
-          echo "$OUT" | head -n 80 | while IFS= read -r line; do echo "::error::$line"; done
+          echo "::error::TYPECHECK_EXIT=$CODE"
+          echo "$OUT" | grep -E "error:" | head -n 20 | while IFS= read -r line; do echo "::error::$line"; done
           exit $CODE
