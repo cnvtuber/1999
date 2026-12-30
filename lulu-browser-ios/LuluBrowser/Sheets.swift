@@ -177,7 +177,12 @@ struct MenuSheet: View {
                                 Button { store.fontScale = min(1.6, store.fontScale + 0.1) } label: { Image(systemName: "plus.circle") }
                             }
                             row("magnifyingglass", "页内查找") { store.findRequested = true; dismiss() }
-                            row("character.book.closed", store.isTranslated ? "显示原文" : "翻译此页") { store.translatePage(); dismiss() }
+                            row("character.book.closed", store.isTranslated ? "显示原文" : "翻译此页（\(store.engineName)）") { store.translatePage(); dismiss() }
+                            Picker(selection: $store.translateEngine) {
+                                Text("谷歌翻译").tag("google")
+                                Text("微软翻译").tag("microsoft")
+                                Text("AI 翻译").tag("ai")
+                            } label: { Label("翻译引擎", systemImage: "globe") }
                             row("doc.plaintext", "阅读模式") { store.readerMode(); dismiss() }
                             row("safari", "在 Safari 打开") {
                                 if let u = store.activeURL { UIApplication.shared.open(u) }
@@ -312,6 +317,18 @@ struct SettingsSheet: View {
                     }
                 }
                 Section("翻译") {
+                    Picker("翻译引擎", selection: $store.translateEngine) {
+                        Text("谷歌翻译").tag("google")
+                        Text("微软翻译").tag("microsoft")
+                        Text("AI 翻译").tag("ai")
+                    }
+                    if store.translateEngine == "ai" {
+                        TextField("API 地址（OpenAI 兼容）", text: $store.aiBaseURL)
+                            .autocapitalization(.none).disableAutocorrection(true).font(.caption)
+                        SecureField("API 密钥（自填）", text: $store.aiKey).font(.caption)
+                        TextField("模型", text: $store.aiModel)
+                            .autocapitalization(.none).disableAutocorrection(true).font(.caption)
+                    }
                     Picker("目标语言", selection: $store.translateLang) {
                         Text("简体中文").tag("zh-CN")
                         Text("繁體中文").tag("zh-TW")

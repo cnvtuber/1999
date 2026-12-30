@@ -47,6 +47,19 @@ enum SearchEngine: String, CaseIterable, Identifiable {
     @Published var translateLang: String = UserDefaults.standard.string(forKey: "translateLang") ?? "zh-CN" {
         didSet { UserDefaults.standard.set(translateLang, forKey: "translateLang") }
     }
+    @Published var translateEngine: String = UserDefaults.standard.string(forKey: "translateEngine") ?? "google" {
+        didSet { UserDefaults.standard.set(translateEngine, forKey: "translateEngine") }
+    }
+    @Published var aiBaseURL: String = UserDefaults.standard.string(forKey: "aiBaseURL") ?? "https://freeapi.dgbmc.top/v1" {
+        didSet { UserDefaults.standard.set(aiBaseURL, forKey: "aiBaseURL") }
+    }
+    @Published var aiModel: String = UserDefaults.standard.string(forKey: "aiModel") ?? "grok-4.7" {
+        didSet { UserDefaults.standard.set(aiModel, forKey: "aiModel") }
+    }
+    @Published var aiKey: String = Keychain.get("aiTranslateKey") ?? "" {
+        didSet { Keychain.set(aiKey, for: "aiTranslateKey") }
+    }
+    @Published var translateStatus = ""
     weak var webView: WKWebView?
     private var cancellables: Set<AnyCancellable> = []
     private var file: URL {
@@ -167,39 +180,94 @@ enum SearchEngine: String, CaseIterable, Identifiable {
     func translatePage() {
         if isTranslated {
             webView?.evaluateJavaScript("window.__luluRestore&&window.__luluRestore()", completionHandler: nil)
-            isTranslated = false; return
+            isTranslated = false; translateStatus = ""; return
         }
-        let lang = translateLang
-        let js = """
-        (async function(){
-          if(window.__luluOrig){ window.__luluRestore(); }
-          var nodes=[]; var walker=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);
-          var n; while(n=walker.nextNode()){ var t=n.nodeValue.trim();
-            if(t.length>1 && /[A-Za-z\u3040-\u30ff\uac00-\ud7af]/.test(t) && n.parentElement && !/SCRIPT|STYLE|TEXTAREA|INPUT/.test(n.parentElement.tagName)) nodes.push(n); }
-          nodes=nodes.slice(0,300);
-          window.__luluOrig=nodes.map(function(x){return x.nodeValue});
-          window.__luluNodes=nodes;
-          window.__luluRestore=function(){ if(window.__luluNodes){window.__luluNodes.forEach(function(x,i){x.nodeValue=window.__luluOrig[i]});} };
-          var chunks=[]; var cur=[]; var len=0;
-          nodes.forEach(function(x){ var v=x.nodeValue.trim();
-            if(len+v.length>1200 && cur.length){chunks.push(cur);cur=[];len=0;}
-            cur.push(x); len+=v.length+4; });
-          if(cur.length) chunks.push(cur);
-          for(var c=0;c<chunks.length;c++){
-            var group=chunks[c];
-            var q=group.map(function(x){return x.nodeValue.trim()}).join('\\n@@@\\n');
-            try{
-              var r=await fetch('https://api.mymemory.translated.net/get?q='+encodeURIComponent(q)+'&langpair=autodetect|__LANG__');
-              var j=await r.json();
-              var out=(j.responseData&&j.responseData.translatedText)||'';
-              var parts=out.split(/\\s*@@@\\s*/);
-              group.forEach(function(x,i){ if(parts[i]) x.nodeValue=parts[i]; });
-            }catch(e){}
-          }
-        })()
-        """.replacingOccurrences(of: "__LANG__", with: lang)
-        webView?.evaluateJavaScript(js, completionHandler: nil)
-        isTranslated = true
+        Task { @MainActor in await runTranslate() }
+    }
+    private func runTranslate() async {
+        guard let wv = webView else { return }
+        translateStatus = "翻译中…"
+        let collect = """
+        (function(){var nodes=[];var w=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);var n;
+        while(n=w.nextNode()){var t=n.nodeValue.trim();
+        if(t.length>1&&/[A-Za-z\\u3040-\\u30ff\\uac00-\\ud7af]/.test(t)&&n.parentElement&&!/SCRIPT|STYLE|TEXTAREA|INPUT/.test(n.parentElement.tagName))nodes.push(n);}
+        nodes=nodes.slice(0,300);window.__luluNodes=nodes;
+        window.__luluOrig=nodes.map(function(x){return x.nodeValue});
+        window.__luluRestore=function(){if(window.__luluNodes)window.__luluNodes.forEach(function(x,i){x.nodeValue=window.__luluOrig[i]})};
+        return JSON.stringify(nodes.map(function(x){return x.nodeValue.trim()}));})()
+        """
+        guard let raw = try? await wv.evaluateJavaScript(collect) as? String,
+              let texts = try? JSONDecoder().decode([String].self, from: Data(raw.utf8)), !texts.isEmpty else {
+            translateStatus = "本页没有可翻译文本"; return
+        }
+        var results: [String] = []
+        var i = 0
+        while i < texts.count {
+            var batch: [String] = []; var len = 0
+            while i < texts.count && len + texts[i].count < 1500 { batch.append(texts[i]); len += texts[i].count + 4; i += 1 }
+            let joined = batch.joined(separator: "\n@@@\n")
+            let out = await translateText(joined)
+            var parts = out.components(separatedBy: "@@@").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            while parts.count < batch.count { parts.append(batch[parts.count]) }
+            results += Array(parts.prefix(batch.count))
+        }
+        if let data = try? JSONEncoder().encode(results), let json = String(data: data, encoding: .utf8) {
+            _ = try? await wv.evaluateJavaScript(
+                "(function(a){if(window.__luluNodes)window.__luluNodes.forEach(function(x,i){if(a[i])x.nodeValue=a[i]})})(\(json))")
+            isTranslated = true; translateStatus = "已翻译（\(engineName)）"
+        }
+    }
+    var engineName: String {
+        switch translateEngine { case "microsoft": return "微软翻译"; case "ai": return "AI 翻译"; default: return "谷歌翻译" }
+    }
+    private func translateText(_ q: String) async -> String {
+        switch translateEngine {
+        case "microsoft": return await microsoftTranslate(q)
+        case "ai": return await aiTranslate(q)
+        default: return await googleTranslate(q)
+        }
+    }
+    private func googleTranslate(_ q: String) async -> String {
+        let tl = translateLang == "zh-CN" ? "zh-CN" : translateLang
+        var c = URLComponents(string: "https://translate.googleapis.com/translate_a/single")!
+        c.queryItems = [URLQueryItem(name: "client", value: "gtx"), URLQueryItem(name: "sl", value: "auto"),
+                        URLQueryItem(name: "tl", value: tl), URLQueryItem(name: "dt", value: "t"),
+                        URLQueryItem(name: "q", value: q)]
+        guard let url = c.url, let (data, _) = try? await URLSession.shared.data(from: url),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [Any],
+              let segs = obj.first as? [[Any]] else { return q }
+        return segs.compactMap { $0.first as? String }.joined()
+    }
+    private func microsoftTranslate(_ q: String) async -> String {
+        let to = translateLang == "zh-CN" ? "zh-Hans" : (translateLang == "zh-TW" ? "zh-Hant" : translateLang)
+        guard let url = URL(string: "https://edge.microsoft.com/translate/translatetext?api-version=3.0&to=\(to)") else { return q }
+        var req = URLRequest(url: url); req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: [["Text": q]])
+        guard let (data, _) = try? await URLSession.shared.data(for: req),
+              let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+              let tr = arr.first?["translations"] as? [[String: Any]],
+              let text = tr.first?["text"] as? String else { return q }
+        return text
+    }
+    private func aiTranslate(_ q: String) async -> String {
+        let base = aiBaseURL.hasSuffix("/") ? String(aiBaseURL.dropLast()) : aiBaseURL
+        guard !aiKey.isEmpty, let url = URL(string: base + "/chat/completions") else {
+            translateStatus = "AI 翻译需在设置填 API 密钥"; return q
+        }
+        var req = URLRequest(url: url); req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(aiKey)", forHTTPHeaderField: "Authorization")
+        let body: [String: Any] = ["model": aiModel, "temperature": 0.2, "messages": [
+            ["role": "system", "content": "你是翻译引擎。把用户文本翻译为\(translateLang)，只输出译文，保留 @@@ 分隔符原样，不要解释。"],
+            ["role": "user", "content": q]]]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        guard let (data, _) = try? await URLSession.shared.data(for: req),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let choices = obj["choices"] as? [[String: Any]],
+              let msg = choices.first?["message"] as? [String: Any],
+              let text = msg["content"] as? String else { return q }
+        return text
     }
     func clearBrowsingData() {
         data.history = []; save()

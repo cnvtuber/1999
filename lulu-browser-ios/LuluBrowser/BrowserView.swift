@@ -167,9 +167,8 @@ struct BrowserView: View {
             toolBtn("chevron.left", store.canBack) { store.webView?.goBack() }
             toolBtn("chevron.right", store.canForward) { store.webView?.goForward() }
             Button { store.newTab(isPrivate: store.isPrivate) } label: {
-                Image(systemName: "plus").font(.title3.weight(.semibold)).foregroundColor(.white)
-                    .frame(width: 40, height: 40).background(Theme.grad).clipShape(Circle())
-                    .shadow(color: Theme.accent.opacity(0.35), radius: 5, y: 2)
+                Image(systemName: "plus").font(.title3.weight(.semibold)).foregroundColor(.primary)
+                    .frame(width: 42, height: 42).background(Color(.secondarySystemBackground)).clipShape(Circle())
             }.frame(maxWidth: .infinity)
             Button { sheet = .tabs } label: {
                 ZStack {
