@@ -13,6 +13,33 @@ struct BrowserExtension: Codable, Identifiable {
     var matches: [String] = ["*://*/*"]
     var category: String = "工具"; var icon: String = "puzzlepiece.extension.fill"; var contentJS: String = ""
     var popupHTML: String = ""
+    var runAt: String = "document_end"
+    var excludeMatches: [String] = []
+    init(id: UUID = UUID(), extID: String = "", name: String, desc: String = "", version: String = "1.0",
+         enabled: Bool = true, matches: [String] = ["*://*/*"], category: String = "工具",
+         icon: String = "puzzlepiece.extension.fill", contentJS: String = "", popupHTML: String = "",
+         runAt: String = "document_end", excludeMatches: [String] = []) {
+        self.id = id; self.extID = extID; self.name = name; self.desc = desc; self.version = version
+        self.enabled = enabled; self.matches = matches; self.category = category; self.icon = icon
+        self.contentJS = contentJS; self.popupHTML = popupHTML; self.runAt = runAt
+        self.excludeMatches = excludeMatches
+    }
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        extID = try c.decodeIfPresent(String.self, forKey: .extID) ?? ""
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? "扩展"
+        desc = try c.decodeIfPresent(String.self, forKey: .desc) ?? ""
+        version = try c.decodeIfPresent(String.self, forKey: .version) ?? "1.0"
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        matches = try c.decodeIfPresent([String].self, forKey: .matches) ?? ["*://*/*"]
+        category = try c.decodeIfPresent(String.self, forKey: .category) ?? "工具"
+        icon = try c.decodeIfPresent(String.self, forKey: .icon) ?? "puzzlepiece.extension.fill"
+        contentJS = try c.decodeIfPresent(String.self, forKey: .contentJS) ?? ""
+        popupHTML = try c.decodeIfPresent(String.self, forKey: .popupHTML) ?? ""
+        runAt = try c.decodeIfPresent(String.self, forKey: .runAt) ?? "document_end"
+        excludeMatches = try c.decodeIfPresent([String].self, forKey: .excludeMatches) ?? []
+    }
 }
 
 enum ExtensionInstaller {
@@ -26,6 +53,8 @@ enum ExtensionInstaller {
             if off < d.count { d = d.subdata(in: off..<d.count) }
         }
         var out: [String: Data] = [:]
+        // 先走中央目录（很多 zip 本地头 compSize=0 用 data descriptor，旧解析直接失败）
+        if let cd = unzipCentral(d), !cd.isEmpty { return cd }
         var i = 0
         func u16(_ o: Int) -> Int { Int(d[o]) | Int(d[o+1]) << 8 }
         func u32(_ o: Int) -> Int { Int(d[o]) | Int(d[o+1]) << 8 | Int(d[o+2]) << 16 | Int(d[o+3]) << 24 }
@@ -44,6 +73,38 @@ enum ExtensionInstaller {
             if method == 0 { out[name] = comp }
             else if method == 8, let dec = inflate(comp) { out[name] = dec }
             i = dataStart + compSize
+        }
+        return out
+    }
+    static func unzipCentral(_ d: Data) -> [String: Data]? {
+        func u16(_ o: Int) -> Int { Int(d[o]) | Int(d[o+1]) << 8 }
+        func u32(_ o: Int) -> Int { Int(d[o]) | Int(d[o+1]) << 8 | Int(d[o+2]) << 16 | Int(d[o+3]) << 24 }
+        var eocd = -1
+        var j = d.count - 22
+        while j >= 0 {
+            if d[j] == 0x50, d[j+1] == 0x4B, d[j+2] == 0x05, d[j+3] == 0x06 { eocd = j; break }
+            j -= 1
+        }
+        guard eocd >= 0 else { return nil }
+        var i = u32(eocd + 16)
+        var out: [String: Data] = [:]
+        while i + 46 <= d.count, d[i] == 0x50, d[i+1] == 0x4B, d[i+2] == 0x01, d[i+3] == 0x02 {
+            let method = u16(i + 10)
+            let compSize = u32(i + 20)
+            let nameLen = u16(i + 28); let extraLen = u16(i + 30); let commentLen = u16(i + 32)
+            let localOff = u32(i + 42)
+            guard i + 46 + nameLen <= d.count,
+                  let name = String(data: d.subdata(in: i+46..<i+46+nameLen), encoding: .utf8) else { break }
+            if localOff + 30 <= d.count, d[localOff] == 0x50, d[localOff+1] == 0x4B {
+                let ln = u16(localOff + 26); let le = u16(localOff + 28)
+                let start = localOff + 30 + ln + le
+                if start + compSize <= d.count {
+                    let comp = d.subdata(in: start..<start+compSize)
+                    if method == 0 { out[name] = comp }
+                    else if method == 8, let dec = inflate(comp) { out[name] = dec }
+                }
+            }
+            i += 46 + nameLen + extraLen + commentLen
         }
         return out
     }
@@ -67,15 +128,29 @@ enum ExtensionInstaller {
         guard let mk = manifestKey, let md = files[mk],
               let m = try? JSONSerialization.jsonObject(with: md) as? [String: Any] else { return nil }
         let prefix = String(mk.dropLast("manifest.json".count))
-        var ext = BrowserExtension(name: (m["name"] as? String) ?? "扩展")
+        func msg(_ v: String?) -> String {
+            guard let v else { return "" }
+            if v.hasPrefix("__MSG_"), v.hasSuffix("__") {
+                let key = String(v.dropFirst(6).dropLast(2))
+                for loc in ["zh_CN", "zh_TW", "en", "en_US"] {
+                    if let d = files[prefix + "_locales/\(loc)/messages.json"] ?? files["_locales/\(loc)/messages.json"],
+                       let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                       let e = o[key] as? [String: Any], let t = e["message"] as? String { return t }
+                }
+            }
+            return v
+        }
+        var ext = BrowserExtension(name: msg(m["name"] as? String).isEmpty ? "扩展" : msg(m["name"] as? String))
         ext.extID = extID
-        ext.desc = (m["description"] as? String) ?? ""
+        ext.desc = msg(m["description"] as? String)
         ext.version = (m["version"] as? String) ?? "1.0"
         var jsParts: [String] = []
         var matches: [String] = []
         if let scripts = m["content_scripts"] as? [[String: Any]] {
             for s in scripts {
                 matches += (s["matches"] as? [String]) ?? []
+                ext.excludeMatches += (s["exclude_matches"] as? [String]) ?? []
+                if let r = s["run_at"] as? String { ext.runAt = r }
                 for f in (s["js"] as? [String]) ?? [] {
                     if let d = files[prefix + f] ?? files[f], let code = String(data: d, encoding: .utf8) {
                         jsParts.append(code)
@@ -94,11 +169,56 @@ enum ExtensionInstaller {
         let action = (m["action"] as? [String: Any]) ?? (m["browser_action"] as? [String: Any])
         if let pop = action?["default_popup"] as? String,
            let d = files[prefix + pop] ?? files[pop],
-           let html = String(data: d, encoding: .utf8) { ext.popupHTML = html }
+           var html = String(data: d, encoding: .utf8) {
+            // 内联 popup 引用的外部 js/css（旧版只存 HTML，popup 打开是死的）
+            let popDir = (pop as NSString).deletingLastPathComponent
+            func resolve(_ ref: String) -> String? {
+                let clean = ref.hasPrefix("/") ? String(ref.dropFirst()) : ref
+                for cand in [prefix + clean, clean, prefix + popDir + "/" + clean, popDir + "/" + clean] {
+                    if let fd = files[cand], let t = String(data: fd, encoding: .utf8) { return t }
+                }
+                return nil
+            }
+            for tag in ["script", "link"] {
+                while let r = html.range(of: "<\(tag)[^>]*?(?:src|href)=\"([^\"]+)\"[^>]*>(?:</\(tag)>)?",
+                                         options: .regularExpression) {
+                    let m = String(html[r])
+                    let ref = m.components(separatedBy: "\"").dropFirst().first ?? ""
+                    let code = resolve(ref) ?? ""
+                    html.replaceSubrange(r, with: tag == "script"
+                        ? "<script>\(code.replacingOccurrences(of: "</script>", with: "<\\/script>"))</script>"
+                        : "<style>\(code)</style>")
+                }
+            }
+            ext.popupHTML = html
+        }
         if ext.contentJS.isEmpty && ext.popupHTML.isEmpty {
             ext.desc += "（此扩展主要依赖后台脚本，兼容层暂不支持其核心功能）"
         }
         return ext
+    }
+    // 运行时匹配守卫：注入全部扩展，JS 里按当前 location 判断 matches/exclude
+    static func guardedJS(_ ext: BrowserExtension) -> String {
+        func json(_ a: [String]) -> String {
+            (try? JSONSerialization.data(withJSONObject: a)).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+        }
+        let name = ext.name.replacingOccurrences(of: "'", with: "\\'")
+        return """
+        (function(){
+          function glob(p,v){ if(p==='<all_urls>') return true;
+            var re='^'+p.replace(/[.+?^${}()|[\]\\]/g,'\\\\$&').replace(/\*/g,'.*')+'$';
+            re=re.replace('://.*\\.','://(.*\\.)?');
+            try{return new RegExp(re).test(v);}catch(e){return false;} }
+          var url=location.href;
+          var inc=\(json(ext.matches)), exc=\(json(ext.excludeMatches));
+          if(exc.some(function(p){return glob(p,url)})) return;
+          if(inc.length && !inc.some(function(p){return glob(p,url)})) return;
+          window.__orangeExt=window.__orangeExt||{};
+          try{ (function(){ \(ext.contentJS) })();
+            window.__orangeExt['\(name)']=true;
+          }catch(e){ window.__orangeExt['\(name)']='error: '+e.message; console.error('[橘子扩展 \(name)]',e); }
+        })();
+        """
     }
     static func chromeShim(extID: String) -> String {
         """
@@ -106,17 +226,21 @@ enum ExtensionInstaller {
           var store={};
           window.chrome=window.chrome||{};
           chrome.storage={local:{
-            get:function(k,cb){var r={};(Array.isArray(k)?k:[k]).forEach(function(x){if(store[x]!==undefined)r[x]=store[x]});cb&&cb(r);return Promise.resolve(r);},
+            get:function(k,cb){var r={};if(k==null){r=Object.assign({},store);}else if(typeof k==='object'&&!Array.isArray(k)){Object.keys(k).forEach(function(x){r[x]=store[x]!==undefined?store[x]:k[x]});}else{(Array.isArray(k)?k:[k]).forEach(function(x){if(store[x]!==undefined)r[x]=store[x]});}cb&&cb(r);return Promise.resolve(r);},
             set:function(o,cb){Object.assign(store,o);cb&&cb();return Promise.resolve();},
             remove:function(k,cb){delete store[k];cb&&cb();return Promise.resolve();}
           },sync:null};
           chrome.storage.sync=chrome.storage.local;
-          chrome.runtime={id:'\(extID)',getURL:function(p){return p;},
+          chrome.runtime={id:'\(extID)',lastError:null,getURL:function(p){return p;},
             sendMessage:function(m,cb){cb&&cb();return Promise.resolve();},
             onMessage:{addListener:function(){}},getManifest:function(){return{};}};
           chrome.tabs={query:function(q,cb){var r=[{id:1,url:location.href,title:document.title,active:true}];cb&&cb(r);return Promise.resolve(r);},
             sendMessage:function(id,m,cb){cb&&cb();return Promise.resolve();}};
           chrome.i18n={getMessage:function(k){return k;}};
+          chrome.storage.onChanged={addListener:function(){}};
+          chrome.tabs.create=function(o){location.href=o.url;};
+          chrome.action={onClicked:{addListener:function(){}},setBadgeText:function(){}};
+          chrome.browserAction=chrome.action;
         })();
         """
     }
@@ -143,6 +267,10 @@ enum MarketCatalog {
         MarketItem(id: "copy", name: "解除复制限制", desc: "恢复网页文字选择与右键", category: "工具", icon: "doc.on.doc.fill") {
             BrowserExtension(extID: "copy", name: "解除复制限制", desc: "可选中复制", category: "工具", icon: "doc.on.doc.fill",
                 contentJS: "var s=document.createElement('style');s.textContent='*{user-select:text!important;-webkit-user-select:text!important}';document.head.appendChild(s);document.addEventListener('contextmenu',function(e){e.stopPropagation()},true);")
+        },
+        MarketItem(id: "selftest", name: "扩展自检", desc: "装好后任意网页左下角出现绿色徽章，证明扩展真生效", category: "工具", icon: "checkmark.seal.fill") {
+            BrowserExtension(extID: "selftest", name: "扩展自检", desc: "生效徽章", category: "工具", icon: "checkmark.seal.fill",
+                contentJS: "var b=document.createElement('div');b.id='orange-ext-badge';b.textContent='🍊 扩展已生效';b.style.cssText='position:fixed;left:12px;bottom:90px;background:#16a34a;color:#fff;padding:6px 12px;border-radius:999px;font-size:13px;z-index:99999;box-shadow:0 4px 12px rgba(0,0,0,.25)';(document.body||document.documentElement).appendChild(b);")
         },
         MarketItem(id: "top", name: "回到顶部", desc: "页面右下角加回到顶部按钮", category: "工具", icon: "arrow.up.circle.fill") {
             BrowserExtension(extID: "top", name: "回到顶部", desc: "一键回顶", category: "工具", icon: "arrow.up.circle.fill",
@@ -200,8 +328,8 @@ struct ExtensionsSheet: View {
                                 Text("已安装").font(.caption).foregroundColor(.secondary)
                             } else {
                                 Button("安装") {
-                                    store.data.extensions.append(item.make()); store.save()
-                                    message = "已安装：\(item.name)，刷新页面生效"
+                                    store.data.extensions.append(item.make()); store.refreshInjections()
+                                    message = "已安装：\(item.name)，已自动刷新当前页"
                                 }.buttonStyle(.borderedProminent).tint(Theme.accent)
                             }
                         }
@@ -221,11 +349,20 @@ struct ExtensionsSheet: View {
                                 Button("打开") { popupExt = ext }.font(.caption)
                             }
                             Toggle("", isOn: $ext.enabled).labelsHidden()
-                                .onChange(of: ext.enabled) { _ in store.save() }
+                                .onChange(of: ext.enabled) { _ in store.refreshInjections() }
                         }
                     }
-                    .onDelete { store.data.extensions.remove(atOffsets: $0); store.save() }
+                    .onDelete { store.data.extensions.remove(atOffsets: $0); store.refreshInjections() }
                     Button("导入扩展包（zip / crx）") { showImport = true }
+                    Button("运行扩展自检（当前页）") {
+                        Task { @MainActor in
+                            let r = try? await store.webView?.evaluateJavaScript(
+                                "JSON.stringify(window.__orangeExt||{})") as? String
+                            message = (r == nil || r == "{}")
+                                ? "自检：当前页暂无扩展运行（先打开任意网页，装「扩展自检」看徽章）"
+                                : "自检结果：\(r!)"
+                        }
+                    }
                 }
             }
             .searchable(text: $query, prompt: "搜索扩展")
@@ -245,8 +382,8 @@ struct ExtensionsSheet: View {
             message = "解析失败：包里没有 manifest.json"; return
         }
         store.data.extensions.removeAll { $0.name == ext.name }
-        store.data.extensions.append(ext); store.save()
-        message = "已安装：\(ext.name)，刷新页面生效"
+        store.data.extensions.append(ext); store.refreshInjections()
+        message = "已安装：\(ext.name)，已自动刷新当前页"
     }
     func installFromStore(_ input: String) async {
         let t = input.trimmingCharacters(in: .whitespaces)

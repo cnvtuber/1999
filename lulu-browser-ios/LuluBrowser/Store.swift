@@ -106,6 +106,13 @@ enum SearchEngine: String, CaseIterable, Identifiable {
         if data.tabs.indices.contains(data.activeTab) { data.tabs[data.activeTab].url = t }
         address = url.host ?? t; save(); load(url)
     }
+    // 扩展/脚本安装、开关、删除后立即重注入并刷新当前页（旧版只在地址栏跳转时注入，刷新不生效）
+    func refreshInjections() {
+        save()
+        guard let wv = webView else { return }
+        ScriptEngine.installAll(into: wv, store: self)
+        if let u = wv.url, u.scheme == "http" || u.scheme == "https" { wv.reload() }
+    }
     func load(_ url: URL) {
         guard let wv = webView else { return }
         ScriptEngine.install(into: wv, url: url, store: self)

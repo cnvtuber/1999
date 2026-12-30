@@ -81,6 +81,10 @@ struct WebView: UIViewRepresentable {
                 Task { @MainActor in store.newTab(u.absoluteString, isPrivate: store.isPrivate) }
                 decisionHandler(.cancel); return
             }
+            if action.targetFrame?.isMainFrame == true, let u = action.request.url,
+               u.scheme == "http" || u.scheme == "https" {
+                MainActor.assumeIsolated { ScriptEngine.install(into: wv, url: u, store: store) }
+            }
             decisionHandler(.allow)
         }
         func webView(_ wv: WKWebView, decidePolicyFor response: WKNavigationResponse,

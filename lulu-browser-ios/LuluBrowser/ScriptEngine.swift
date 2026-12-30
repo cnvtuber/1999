@@ -30,6 +30,9 @@ enum ScriptEngine {
         })();
         """
     }
+    @MainActor static func installAll(into wv: WKWebView, store: Store) {
+        install(into: wv, url: wv.url ?? store.activeURL ?? URL(string: "about:blank")!, store: store)
+    }
     @MainActor static func install(into wv: WKWebView, url: URL, store: Store) {
         let cc = wv.configuration.userContentController
         cc.removeAllUserScripts()
@@ -43,14 +46,14 @@ enum ScriptEngine {
             cc.addUserScript(WKUserScript(source: shim(scriptName: s.name, values: vals), injectionTime: .atDocumentStart, forMainFrameOnly: false))
             cc.addUserScript(WKUserScript(source: s.code, injectionTime: time, forMainFrameOnly: false))
         }
+        // 扩展：全部注入 + JS 运行时按 location 匹配守卫。
+        // 这样站内跳转/刷新/重定向到新域名也生效，不再只认首次 load 的 URL。
         for ext in store.data.extensions where ext.enabled && !ext.contentJS.isEmpty {
-            let applies = ext.matches.contains { UserScript.glob($0, url.absoluteString) }
-            if applies {
-                cc.addUserScript(WKUserScript(source: ExtensionInstaller.chromeShim(extID: ext.extID),
-                                              injectionTime: .atDocumentStart, forMainFrameOnly: false))
-                cc.addUserScript(WKUserScript(source: ext.contentJS,
-                                              injectionTime: .atDocumentEnd, forMainFrameOnly: false))
-            }
+            cc.addUserScript(WKUserScript(source: ExtensionInstaller.chromeShim(extID: ext.extID),
+                                          injectionTime: .atDocumentStart, forMainFrameOnly: false))
+            cc.addUserScript(WKUserScript(source: ExtensionInstaller.guardedJS(ext),
+                                          injectionTime: ext.runAt.contains("start") ? .atDocumentStart : .atDocumentEnd,
+                                          forMainFrameOnly: false))
         }
     }
 }
