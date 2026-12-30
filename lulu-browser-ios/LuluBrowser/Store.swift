@@ -551,7 +551,7 @@ address = displayAddress
         var failed = 0
         var done = 0
         var i = 0
-        let batchLimit = translateEngine == "ai" ? 1200 : 900
+        let batchLimit = translateEngine == "ai" ? 600 : 900
         while i < todo.count {
             var batchIdx: [Int] = []; var len = 0
             while i < todo.count && (batchIdx.isEmpty || len + texts[todo[i]].count < batchLimit) {
@@ -787,9 +787,10 @@ address = displayAddress
         var req = URLRequest(url: url, timeoutInterval: timeout); req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        let body: [String: Any] = ["model": model, "temperature": 0.2, "stream": false, "messages": [
-            ["role": "system", "content": system],
-            ["role": "user", "content": user]]]
+        // 最小化请求体兼容各家代理：只发 model+messages，不带 temperature/stream，
+        // system 指令合并进单条 user（部分 Grok 代理不支持 system role 或额外参数会挂起/报错）
+        let prompt = system.isEmpty ? user : system + "\n\n" + user
+        let body: [String: Any] = ["model": model, "messages": [["role": "user", "content": prompt]]]
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = timeout
@@ -807,14 +808,36 @@ address = displayAddress
                     : "AI 翻译失败（HTTP \(code)）\(msg.isEmpty ? "" : "：\(msg)")"
                 return nil
             }
-            guard let choices = obj?["choices"] as? [[String: Any]],
-                  let msg = choices.first?["message"] as? [String: Any] else {
-                translateStatus = "AI 翻译返回格式不对，检查模型是否支持聊天接口"; return nil
+            // 兼容多种返回：标准 message.content / 分段数组 / choices.text / delta.content / SSE 流式文本
+            if let choices = obj?["choices"] as? [[String: Any]], let first = choices.first {
+                if let msg = first["message"] as? [String: Any] {
+                    if let text = msg["content"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return text }
+                    if let parts = msg["content"] as? [[String: Any]] {
+                        let text = parts.compactMap { $0["text"] as? String }.joined()
+                        if !text.isEmpty { return text }
+                    }
+                }
+                if let text = first["text"] as? String, !text.isEmpty { return text }
+                if let delta = first["delta"] as? [String: Any], let text = delta["content"] as? String, !text.isEmpty { return text }
             }
-            if let text = msg["content"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return text }
-            if let parts = msg["content"] as? [[String: Any]] { // 部分接口 content 是分段数组
-                let text = parts.compactMap { $0["text"] as? String }.joined()
-                if !text.isEmpty { return text }
+            if let raw = String(data: data, encoding: .utf8), raw.contains("data:") { // 接口擅自流式返回时拼 SSE
+                var pieces: [String] = []
+                for line in raw.components(separatedBy: "\n") where line.hasPrefix("data:") {
+                    let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                    if payload == "[DONE]" || payload.isEmpty { continue }
+                    if let d = payload.data(using: .utf8),
+                       let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                       let ch = (o["choices"] as? [[String: Any]])?.first {
+                        if let delta = ch["delta"] as? [String: Any], let t = delta["content"] as? String { pieces.append(t) }
+                        else if let msg = ch["message"] as? [String: Any], let t = msg["content"] as? String { pieces.append(t) }
+                        else if let t = ch["text"] as? String { pieces.append(t) }
+                    }
+                }
+                let joined = pieces.joined()
+                if !joined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return joined }
+            }
+            if obj?["choices"] == nil {
+                translateStatus = "AI 翻译返回格式不对，检查模型是否支持聊天接口"; return nil
             }
             translateStatus = "AI 翻译返回空译文，换个模型试试"
             return nil
@@ -861,18 +884,18 @@ address = displayAddress
         aiTestGeneration += 1
         let gen = aiTestGeneration
         aiTesting = true
-        aiTestStatus = "测试中…（最多等 20 秒）"
-        // 看门狗：25 秒还没结果就强制复位并明示，绝不一直「测试中」
+        aiTestStatus = "测试中…（最多等 60 秒，慢模型耐心等）"
+        // 看门狗：65 秒还没结果就强制复位并明示，绝不一直「测试中」
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 25_000_000_000)
+            try? await Task.sleep(nanoseconds: 65_000_000_000)
             if gen == aiTestGeneration && aiTesting {
                 aiTesting = false
-                aiTestStatus = "测试超时（25 秒没回应）：检查网络、API 地址和模型，再点一次"
+                aiTestStatus = "测试超时（60 秒没回应）：检查网络、API 地址和模型，再点一次"
             }
         }
         Task { @MainActor in
             let saved = translateStatus
-            let out = await aiTranslate("Hello, world", timeout: 20)
+            let out = await aiTranslate("Hello, world", timeout: 60)
             guard gen == aiTestGeneration, aiTesting else { return } // 已被看门狗判超时，迟到结果不覆盖
             aiTesting = false // 状态必复位
             if let out, out.trimmingCharacters(in: .whitespacesAndNewlines) == "Hello, world" {
