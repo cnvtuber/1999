@@ -80,7 +80,7 @@ struct Persisted: Codable {
         let c = try d.container(keyedBy: CodingKeys.self)
         tabs = try c.decodeIfPresent([TabState].self, forKey: .tabs) ?? [TabState()]
         if tabs.isEmpty { tabs = [TabState()] }
-        activeTab = min(try c.decodeIfPresent(Int.self, forKey: .activeTab) ?? 0, tabs.count - 1)
+        activeTab = max(0, min(try c.decodeIfPresent(Int.self, forKey: .activeTab) ?? 0, tabs.count - 1))
         bookmarks = try c.decodeIfPresent([Bookmark].self, forKey: .bookmarks) ?? []
         scripts = try c.decodeIfPresent([UserScript].self, forKey: .scripts) ?? []
         gmValues = try c.decodeIfPresent([String: String].self, forKey: .gmValues) ?? [:]

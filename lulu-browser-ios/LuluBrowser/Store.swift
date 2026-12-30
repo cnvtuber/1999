@@ -7,7 +7,7 @@ enum SearchEngine: String, CaseIterable, Identifiable {
     case google = "Google", bing = "Bing", duckduckgo = "DuckDuckGo", baidu = "百度"
     var id: String { rawValue }
     func url(_ q: String) -> String {
-        let e = q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? q
+        let e = q.addingPercentEncoding(withAllowedCharacters: CharacterSet.urlQueryAllowed.subtracting(CharacterSet(charactersIn: "&+#="))) ?? q
         switch self {
         case .google: return "https://www.google.com/search?q=\(e)"
         case .bing: return "https://www.bing.com/search?q=\(e)"
@@ -150,7 +150,7 @@ enum SearchEngine: String, CaseIterable, Identifiable {
             let looksURL = !t.contains(" ") && (t.contains(".") || t.hasPrefix("localhost"))
             t = looksURL ? "https://" + t : searchEngine.url(t)
         }
-        guard let url = URL(string: t) else { return }
+        guard let url = URL(string: t.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? t) else { return }
         if url.path.lowercased().hasSuffix(".m3u8") { playingURL = url; return }
         if data.tabs.indices.contains(data.activeTab) { data.tabs[data.activeTab].url = t }
         address = url.host ?? t; save(); load(url)
@@ -281,7 +281,7 @@ enum SearchEngine: String, CaseIterable, Identifiable {
         var i = 0
         while i < texts.count {
             var batch: [String] = []; var len = 0
-            while i < texts.count && len + texts[i].count < 1500 { batch.append(texts[i]); len += texts[i].count + 4; i += 1 }
+            while i < texts.count && (batch.isEmpty || len + texts[i].count < 1500) { batch.append(texts[i]); len += texts[i].count + 4; i += 1 }
             let joined = batch.joined(separator: "\n@@@\n")
             let out = await translateText(joined)
             var parts = out.components(separatedBy: "@@@").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -359,7 +359,7 @@ enum SearchEngine: String, CaseIterable, Identifiable {
             data.downloads.insert(item, at: 0); save()
             do {
                 let (tmp, resp) = try await URLSession.shared.download(from: url)
-                let name = resp.suggestedFilename ?? item.name
+                let name = (resp.suggestedFilename ?? item.name).components(separatedBy: "/").last ?? "download"
                 let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Downloads")
                 try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
                 let dest = dir.appendingPathComponent(name)
